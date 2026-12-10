@@ -10,6 +10,7 @@ import {
 	defineTool,
 	type EntryId,
 	type Extension,
+	LiveDoc,
 	ProviderDoc,
 	type Registry,
 	ROOT_CONVERSATION_ID,
@@ -79,7 +80,12 @@ export const rootExtensions = (registry: Registry): Extension[] =>
 
 // A worker brings its own codemode; the scratchpad and the wake-ups are the
 // agent's own: a worker is gone before any of its wake-ups would fire.
-const NOT_FOR_WORKERS = new Set(["codemode", "scratchpad", "scheduler"]);
+const NOT_FOR_WORKERS = new Set([
+	"codemode",
+	"scratchpad",
+	"scheduler",
+	"subagent-control",
+]);
 
 /** The root's extensions a worker gets. */
 export const generalExtensions = (registry: Registry): Extension[] =>
@@ -172,6 +178,14 @@ const aborted = {
 	status: "terminal",
 	outcome: { status: "aborted" },
 } as const;
+
+const STOPPED = "(stopped before answering)";
+
+/** The job's memo that its task `index` has answered. */
+const answeredMemo = (index: number) => `answered:${index}`;
+
+/** The ID the agent knows task `index` of job `job` by, as the log keeps it too. */
+const taskIdOf = (job: TaskId, index: number) => `${job}:${index}`;
 
 const errorMessage = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
@@ -295,7 +309,7 @@ export const createSubagentExtension = ({
 			logJobs(
 				await tx.doc(Log, runtime.conversationId),
 				outcomes.map((outcome, index) => ({
-					id: `${task.id}:${index}`,
+					id: taskIdOf(task.id, index),
 					intent: intents?.[index] ?? "",
 					agent,
 					model: models?.[index] ?? "default",
@@ -587,12 +601,24 @@ export const createSubagentExtension = ({
 								context,
 							)
 						).wait(context);
-						if (settled.status !== "done") return failed(settled.reason);
+						if (settled.status === "done") {
+							// A message the agent sent meanwhile may have started another
+							// run after this answer; the last answer is the one to report.
+							await handle.waitForIdle(context);
+						} else if (settled.reason !== "aborted") {
+							return failed(settled.reason);
+						}
+						// From now on its answer is taken: no message reaches it.
+						await runtime.memo(answeredMemo(index), true, context);
 
 						const { messages } = await runtime.context(conversation, context);
 						const last = messages.at(-1);
+						// A stopped run's partial answer is left out of the context, so a
+						// stopped task, also in a run a message started after its first
+						// answer, ends on another message.
+						const stopped = last?.role !== "assistant";
 						return {
-							text: (last?.role === "assistant" && answerText(last)) || "",
+							text: stopped ? STOPPED : answerText(last),
 							cost: messages.reduce(
 								(sum, message) =>
 									sum +
@@ -616,6 +642,8 @@ export const createSubagentExtension = ({
 				const outcomes = await Promise.all(
 					conversations.map(async (conversation, index) => {
 						const outcome = await answer(conversation, index);
+						// Also when it failed before its conversation could answer.
+						await runtime.memo(answeredMemo(index), true, context);
 						return { ...outcome, seconds: (Date.now() - started) / 1000 };
 					}),
 				);
@@ -667,7 +695,7 @@ export const createSubagentExtension = ({
 				task.input.batch !== undefined
 			) {
 				const { agent, tasks, intents } = task.input;
-				const answers = tasks.map(() => "(stopped before answering)");
+				const answers = tasks.map(() => STOPPED);
 				await reportToRoot(
 					task,
 					runtime,
@@ -690,7 +718,8 @@ export const createSubagentExtension = ({
 			"every task for them in one call. Their answers come to you by " +
 			"themselves, together in one later message, once every one is done; " +
 			"don't wait, check or schedule anything for them, and don't do their " +
-			"tasks yourself meanwhile. When called by a subagent, this tool waits " +
+			"tasks yourself meanwhile. Until a task answers, subagent_send gives " +
+			"it more to go on and subagent_cancel stops it. When called by a subagent, this tool waits " +
 			"for nested work so it can finish before reporting to its parent. A subagent knows " +
 			"nothing of this conversation, so write each task to stand on its " +
 			"own. Label each task with its intent, the kind of task it is " +
@@ -789,7 +818,8 @@ export const createSubagentExtension = ({
 						type: "text",
 						text:
 							`Started ${tasks.length} "${args.agent}" subagent(s) in ` +
-							"the background. Their answers will come to you by themselves; " +
+							`the background, as tasks ${tasks.map((_, index) => taskIdOf(job, index)).join(", ")}. ` +
+							"Their answers will come to you by themselves; " +
 							"end your turn: after a message from the user, tell them briefly " +
 							"they are on it; after a scheduled prompt, answer NO_REPLY.",
 					},
@@ -804,3 +834,118 @@ export const createSubagentExtension = ({
 		tasks: [JobTask],
 	});
 };
+
+type Found =
+	| { status: "unknown" }
+	| { status: "answered" }
+	| { status: "starting" }
+	| { status: "running"; conversation: ConversationId };
+
+// Task `id` of a job the calling conversation started. It is running once
+// its conversation works on it, and answered once its job has taken the answer.
+const findTask = async (
+	id: string,
+	api: ToolExecutionApi,
+	context: Context,
+): Promise<Found> => {
+	const match = /^(\d+):(\d+)$/.exec(id.trim());
+	if (!match) return { status: "unknown" };
+	const job = await api.getTask(Number(match[1]) as TaskId, context);
+	const index = Number(match[2]);
+	if (
+		job?.kind !== "subagent.job" ||
+		job.conversationId !== api.conversationId ||
+		index >= (job.input as JobInput).tasks.length
+	) {
+		return { status: "unknown" };
+	}
+	if (job.state.status === "completing" || job.state.status === "terminal")
+		return { status: "answered" };
+	if (job.memos?.[answeredMemo(index)] !== undefined)
+		return { status: "answered" };
+	const checkpoint = job.state.checkpoint as JobState;
+	const conversation =
+		checkpoint.phase === "run" ? checkpoint.conversations[index] : undefined;
+	if (conversation === undefined) return { status: "starting" };
+	const live = await api.snapshot(LiveDoc, conversation, context);
+	return live?.run === undefined
+		? { status: "starting" }
+		: { status: "running", conversation };
+};
+
+const text = (value: string, isError = false) => ({
+	content: [{ type: "text" as const, text: value }],
+	isError,
+});
+
+const notRunning = (id: string, found: Exclude<Found, { status: "running" }>) =>
+	text(
+		{
+			unknown: `No subagent task "${id}" of yours; the subagent tool's result names them.`,
+			answered: `Task ${id} has already answered; its answer comes to you by itself.`,
+			starting: `Task ${id} is still starting; try again in a moment.`,
+		}[found.status],
+		true,
+	);
+
+const TASK = Type.String({
+	description: "The task's ID, e.g. 12:0, as the subagent tool named it.",
+});
+
+const sendTool = defineTool({
+	name: "subagent_send",
+	replay: "unsafe",
+	description:
+		"Tell a subagent task still running something more: a correction, an " +
+		"answer it needs, a change of plan. It reads it before its next step " +
+		"and answers as usual, with this in mind.",
+	parameters: Type.Object({
+		task: TASK,
+		message: Type.String({
+			description: "Standing on its own: it knows only its task.",
+		}),
+	}),
+	execute: async ({ task, message }, api, context) => {
+		const found = await findTask(task, api, context);
+		if (found.status !== "running") return notRunning(task, found);
+		const handle = await api.conversation(found.conversation, context);
+		if (!handle) return notRunning(task, { status: "answered" });
+		await handle.submit(
+			{
+				type: "input",
+				content: `A message from the agent that gave you this task:\n${message}`,
+				whenBusy: "steer",
+				requestId: `subagent-send:${api.taskId}`,
+			},
+			context,
+		);
+		return text(`Sent to task ${task}.`);
+	},
+});
+
+const cancelTool = defineTool({
+	name: "subagent_cancel",
+	replay: "safe",
+	description:
+		"Stop a subagent task still running, with whatever it started. Its " +
+		"report comes with the rest of its turn's, this one marked stopped.",
+	parameters: Type.Object({ task: TASK }),
+	execute: async ({ task }, api, context) => {
+		const found = await findTask(task, api, context);
+		if (found.status !== "running") return notRunning(task, found);
+		const handle = await api.conversation(found.conversation, context);
+		if (!handle) return notRunning(task, { status: "answered" });
+		// Its nested subagents run in the background and stop with it.
+		await handle.abort(context, { background: true });
+		return text(`Task ${task} stopped.`);
+	},
+});
+
+/**
+ * The agent's own control of the subagents it started; a worker waits for
+ * its own, so it has none.
+ */
+export const SubagentControlExtension = defineExtension({
+	name: "subagent-control",
+	tools: [sendTool, cancelTool],
+});

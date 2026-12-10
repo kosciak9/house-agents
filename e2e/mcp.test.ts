@@ -15,7 +15,9 @@
 // tool's base64 input unchanged, while the model sees the resource without
 // its bytes.
 // Subagents run in the background, several at once, each with the tools of
-// its own policy, and the agent gets their answers. (Their Lightpanda is left
+// its own policy, and the agent gets their answers. While one runs, the agent
+// can send it a message, which its answer takes in, or stop it, which its
+// report says. (Their Lightpanda is left
 // to the deployment's use.)
 // Runs its own bot processes on one session, next to three test MCP servers
 // (`e2e/mcp/server.ts`). The OAuth server is its own authorization server and
@@ -55,6 +57,7 @@ import {
 	connectTestUser,
 	recentMessages,
 	sendAndWaitForReply,
+	waitForBotMessage,
 } from "./telegram/client.ts";
 
 const MINUTE = 60_000;
@@ -70,6 +73,7 @@ const color = COLORS[Math.floor(Math.random() * COLORS.length)] ?? COLORS[0];
 const directory = mkdtempSync(path.join(tmpdir(), "e2e-mcp-"));
 const visitFile = path.join(directory, "visits.txt");
 const callFile = path.join(directory, "scout-calls.txt");
+const holdFile = path.join(directory, "holds.txt");
 const attachmentDir = path.join(directory, "attachments");
 // A PDF and arbitrary binary bytes, which any re-encoding would change.
 const attachments = new Map([
@@ -112,7 +116,7 @@ const startMcpBot = (model?: Model) =>
 			zwiadowca: {
 				description: "Pobiera słowo ze swojego serwera.",
 				prompt: DEFAULT_PROMPT,
-				mcp: { words: ["get_word"] },
+				mcp: { words: ["get_word", "hold"] },
 			},
 		},
 	});
@@ -150,6 +154,7 @@ before(async () => {
 		WORD: scoutWord,
 		VISIT_FILE: visitFile,
 		CALL_FILE: callFile,
+		HOLD_FILE: holdFile,
 		API_KEY: apiKey,
 	});
 	client = await connectTestUser();
@@ -234,7 +239,7 @@ test("mcp: allowed tools work with an API key and OAuth, others are hidden", {
 		);
 		assert.match(
 			tools,
-			/^zwiadowca \(gdy pracuje\):\n· codemode: words__get_word$/m,
+			/^zwiadowca \(gdy pracuje\):\n· codemode: words__get_word, words__hold$/m,
 		);
 	});
 
@@ -384,6 +389,68 @@ return moved;`),
 		// The agent itself may not use `words`: both calls are the subagents'.
 		assert.equal(readFileSync(callFile, "utf8"), "get_word\nget_word\n");
 	});
+
+	await t.test(
+		"the agent messages a running subagent and stops another",
+		async () => {
+			const note = `NOTE-${runId}`;
+			// Each waits in `hold`; the first then answers with the message.
+			const task = script(
+				codemode("return await tools.words__hold({});"),
+				say("{{match:NOTE-[A-Z0-9]+}}"),
+			);
+			await sendAndWaitForReply(
+				client,
+				bot,
+				script(
+					call("subagent", {
+						agent: "zwiadowca",
+						tasks: [
+							{ intent: "e2e.hold", task },
+							{ intent: "e2e.hold", task },
+						],
+					}),
+					say(`HELD-${runId}`),
+				),
+				{ timeoutMs: MINUTE },
+			);
+			const deadline = Date.now() + MINUTE;
+			while (
+				(existsSync(holdFile) ? readFileSync(holdFile, "utf8") : "") !==
+				"held\nheld\n"
+			) {
+				assert.ok(Date.now() < deadline, "the subagents never held");
+				await new Promise((resolve) => setTimeout(resolve, 200));
+			}
+			// The tasks' IDs as the subagent tool's result names them.
+			await sendAndWaitForReply(
+				client,
+				bot,
+				script(
+					call("subagent_send", {
+						task: "{{match:\\d+:0(?=, \\d+:1)}}",
+						message: note,
+					}),
+					call("subagent_cancel", { task: "{{match:\\d+:1(?=\\.)}}" }),
+					say(`CONTROLLED-${runId}`),
+					// Once both have reported back.
+					say(
+						"{{match:(?<=<answer>\\n)NOTE-[A-Z0-9]+}} {{match:\\(stopped before answering\\)}}",
+					),
+				),
+				{
+					matches: (text) => text === `CONTROLLED-${runId}`,
+					timeoutMs: MINUTE,
+				},
+			);
+			const reply = waitForBotMessage(client, bot, {
+				matches: (text) => text.includes(note),
+				timeoutMs: MINUTE,
+			});
+			writeFileSync(`${holdFile}.release`, "");
+			assert.equal(await reply, `${note} (stopped before answering)`);
+		},
+	);
 
 	await t.test("cannot call a tool the server does not allow", async () => {
 		const reply = await sendAndWaitForReply(

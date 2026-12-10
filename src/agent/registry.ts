@@ -7,7 +7,10 @@ import { SchedulerExtension } from "../scheduler/extension.ts";
 import { ScratchpadExtension } from "../scratchpad/scratchpad.ts";
 import { SourcesExtension } from "../sources/sources.ts";
 import { subagents } from "../subagents/config.ts";
-import { createSubagentExtension } from "../subagents/extension.ts";
+import {
+	createSubagentExtension,
+	SubagentControlExtension,
+} from "../subagents/extension.ts";
 import { publishProgress } from "../telegram/progress.ts";
 import { ClockExtension } from "./clock.ts";
 import { memory } from "./memory.ts";
@@ -32,3 +35,4 @@ registry.install(
 		tokens,
 	}),
 );
+registry.install(SubagentControlExtension);

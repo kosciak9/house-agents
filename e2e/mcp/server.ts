@@ -7,11 +7,13 @@
 // attachments, and `receive_attachment` takes one as base64, as a draft
 // does, and answers with the size and SHA-256 it received. With
 // UPDATES_FILE, `get_updates` returns that file's text, which a test rewrites.
+// With HOLD_FILE, `hold` adds a line there and answers once the test creates
+// `<HOLD_FILE>.release`, so a subagent stays busy until then.
 // It answers only requests with `Authorization: Bearer <API_KEY>`,
 // or, with OAUTH=1, with a token it issued as its own OAuth authorization
 // server, which approves every authorization at once.
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import {
 	createServer,
 	type IncomingMessage,
@@ -89,6 +91,11 @@ const createMcpServer = (): Server => {
 				inputSchema: { type: "object", properties: {} },
 			},
 			{
+				name: "hold",
+				description: "Waits until it is released.",
+				inputSchema: { type: "object", properties: {} },
+			},
+			{
 				name: "record_visit",
 				description: "Records a visit under the given name.",
 				inputSchema: {
@@ -150,6 +157,14 @@ const createMcpServer = (): Server => {
 		if (request.params.name === "get_updates" && process.env.UPDATES_FILE) {
 			const text = readFileSync(process.env.UPDATES_FILE, "utf8");
 			return { content: [{ type: "text", text }] };
+		}
+		const holdFile = process.env.HOLD_FILE;
+		if (request.params.name === "hold" && holdFile) {
+			appendFileSync(holdFile, "held\n");
+			while (!existsSync(`${holdFile}.release`)) {
+				await new Promise((resolve) => setTimeout(resolve, 100));
+			}
+			return { content: [{ type: "text", text: "Released." }] };
 		}
 		if (request.params.name === "record_visit") {
 			appendFileSync(visitFile, `${String(request.params.arguments?.name)}\n`);
