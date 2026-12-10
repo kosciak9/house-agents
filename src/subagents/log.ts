@@ -3,8 +3,7 @@ import { defineDoc } from "@earendil-works/pi-durable";
 // Every task the agent's own turns hand to a subagent, once it has answered:
 // what kind of task it was (its intent), on which model, how it went, what it
 // cost and which MCP tools it used. The retro reads the day's to learn which
-// model fits which kind of task, and two failures of one intent within
-// `RETRY_WINDOW` stop a third try.
+// model fits which kind of task.
 
 export type Status = "done" | "partial" | "failed";
 
@@ -24,8 +23,6 @@ export type Job = {
 };
 
 const MAX_JOBS = 500;
-const RETRY_WINDOW = 3 * 60 * 60 * 1000;
-const MAX_FAILURES = 2;
 
 export const Log = defineDoc<{ jobs: Job[] }>({
 	kind: "subagent.log",
@@ -36,7 +33,7 @@ export const Log = defineDoc<{ jobs: Job[] }>({
 	initial: () => ({ jobs: [] }),
 });
 
-/** An intent as the log compares it. */
+/** An intent as the log keeps it, so the retro groups one kind together. */
 export const intentOf = (intent: string): string => intent.trim().toLowerCase();
 
 /** Appends `jobs` not logged yet, keeping the newest `MAX_JOBS`. */
@@ -55,22 +52,3 @@ export const statusOf = (answer: string): Status | null => {
 	const match = STATUS.exec(answer);
 	return match ? ((match[1] as string).toLowerCase() as Status) : null;
 };
-
-/** When tasks of `intent` failed within the window before `now`, if too often. */
-export const tooManyFailures = (
-	jobs: readonly Job[],
-	intent: string,
-	now: number,
-): number[] | undefined => {
-	const failed = jobs
-		.filter(
-			(job) =>
-				job.status === "failed" &&
-				intentOf(job.intent) === intentOf(intent) &&
-				job.at > now - RETRY_WINDOW,
-		)
-		.map(({ at }) => at);
-	return failed.length >= MAX_FAILURES ? failed : undefined;
-};
-
-export const RETRY_HOURS = RETRY_WINDOW / (60 * 60 * 1000);
