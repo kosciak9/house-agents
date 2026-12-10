@@ -32,6 +32,14 @@ import {
 	LOGOUT_COMMAND,
 } from "./mcp.ts";
 import { forwardAssistantMessages } from "./outbound.ts";
+import {
+	cancelSecretRequest,
+	deleteEndedRequest,
+	FORGET_COMMAND,
+	handleForgetSecretCommand,
+	handleSecretsCommand,
+	takeSecretAnswer,
+} from "./secrets.ts";
 
 /**
  * Sends every answer of the conversation to the chat, a word whenever the
@@ -83,9 +91,19 @@ export const startTelegram = async ({ mcp }: { mcp: Mcp }): Promise<void> => {
 			handlers: [createLogoutCommand(mcp)],
 		},
 		{
+			command: "secrets",
+			description: "Sekrety, które agent ma zapisane",
+			handlers: [handleSecretsCommand],
+		},
+		{
+			command: FORGET_COMMAND,
+			description: "Zapomnij sekret",
+			handlers: [handleForgetSecretCommand],
+		},
+		{
 			command: "cancel",
-			description: "Przerwij trwające logowanie",
-			handlers: [cancelMcpLogin, handleCancelCommand],
+			description: "Odmów sekretu albo przerwij trwające logowanie",
+			handlers: [cancelSecretRequest, cancelMcpLogin, handleCancelCommand],
 		},
 		{
 			command: "diagnostics",
@@ -103,6 +121,7 @@ export const startTelegram = async ({ mcp }: { mcp: Mcp }): Promise<void> => {
 	);
 	chat.on(
 		"message:text",
+		takeSecretAnswer,
 		createLoginAnswer(mcp),
 		takeLoginAnswer,
 		handleTextMessage,
@@ -116,6 +135,7 @@ export const startTelegram = async ({ mcp }: { mcp: Mcp }): Promise<void> => {
 		console.error(`Telegram error in update ${ctx.update.update_id}:`, error);
 	});
 
+	await deleteEndedRequest();
 	await bot.start({
 		// In the test environment, messages sent while no bot was running belong
 		// to an earlier test and must not leak into the next one.

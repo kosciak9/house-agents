@@ -9,6 +9,7 @@ import {
 import { defineTool } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 
+import { redactSecrets } from "../secrets/store.ts";
 import { type LocalToolContext, localTool } from "./local-tool.ts";
 
 // Substantial file editing and other jobs can run in a background general subagent.
@@ -172,7 +173,16 @@ export const createCodemodeTool = (tools: readonly CodemodeTool[]) => {
 				}
 				if (content.length === 0)
 					content.push({ type: "text", text: "(no output)" });
-				return { content, isError: !result.ok };
+				// The only way a secret's value could reach the model: scripts get
+				// it from secret_get, and nothing else they do enters the context.
+				return {
+					content: content.map((part) =>
+						part.type === "text"
+							? { ...part, text: redactSecrets(part.text) }
+							: part,
+					),
+					isError: !result.ok,
+				};
 			} finally {
 				await sandbox.close();
 			}
