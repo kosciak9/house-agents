@@ -5,7 +5,7 @@ import { defineDoc } from "@earendil-works/pi-durable";
 // cost and which MCP tools it used. The retro reads the day's to learn which
 // model fits which kind of task.
 
-export type Status = "done" | "partial" | "failed";
+export type Status = "done" | "partial" | "failed" | "stopped";
 
 export type Job = {
 	/** The job's task id and the task's index in it: one entry per task. */
@@ -48,7 +48,9 @@ const STATUS = /^\W*status:\s*(done|partial|failed)\b/i;
 
 /** How an answer says its task went: its opening `Status:` line. */
 export const statusOf = (answer: string): Status | null => {
-	if (/^\((failed|stopped)\b/.test(answer)) return "failed";
+	if (answer.startsWith("(failed")) return "failed";
+	// The agent stopped it: that says nothing of how its model did.
+	if (answer.startsWith("(stopped")) return "stopped";
 	const match = STATUS.exec(answer);
 	return match ? ((match[1] as string).toLowerCase() as Status) : null;
 };
