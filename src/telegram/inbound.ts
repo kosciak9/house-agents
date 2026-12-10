@@ -8,6 +8,7 @@ import { memory } from "../agent/memory.ts";
 import { readDocument } from "../documents/read.ts";
 import { type FileMetadata, putFile } from "../files/store.ts";
 import { officeFormat, officeFormats } from "../office/formats.ts";
+import { redactSecrets } from "../secrets/store.ts";
 import { transcribe } from "../voice/whisper.ts";
 import { bot } from "./bot.ts";
 import { downloadFile, MAX_DOWNLOAD_BYTES } from "./files.ts";
@@ -25,8 +26,14 @@ const fileReference = (file: FileMetadata): string =>
 
 const EXCERPT_LENGTH = 1_000;
 
-const excerpt = (text: string): string =>
-	text.length > EXCERPT_LENGTH ? `${text.slice(0, EXCERPT_LENGTH)}…` : text;
+// Quoted text may come from Telegram rather than the bot's history, e.g. a
+// caption with a secret a script sent.
+const excerpt = (text: string): string => {
+	const redacted = redactSecrets(text);
+	return redacted.length > EXCERPT_LENGTH
+		? `${redacted.slice(0, EXCERPT_LENGTH)}…`
+		: redacted;
+};
 
 // What a message the chat points at said, as far as the bot knows.
 const described = (messageId: number, message?: Message): Said | undefined => {
