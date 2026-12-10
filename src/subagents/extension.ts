@@ -27,18 +27,9 @@ import { connectLightpanda } from "../lightpanda/connect.ts";
 import { type Connection, connectServers } from "../mcp/client.ts";
 import { type ServerConfig, workerPolicy } from "../mcp/config.ts";
 import type { TokenStore } from "../mcp/oauth.ts";
-import { formatTime } from "../scheduler/schedules.ts";
 import { general, type SubagentConfig, workerModels } from "./config.ts";
 import { type Dispatched, dispatch } from "./dispatcher.ts";
-import {
-	intentOf,
-	type Job,
-	Log,
-	logJobs,
-	RETRY_HOURS,
-	statusOf,
-	tooManyFailures,
-} from "./log.ts";
+import { intentOf, type Job, Log, logJobs, statusOf } from "./log.ts";
 
 // The agent hands tasks to subagents with one tool, `subagent`, and carries
 // on: a background task, owned by the agent's conversation but outside its
@@ -703,10 +694,8 @@ export const createSubagentExtension = ({
 			"for nested work so it can finish before reporting to its parent. A subagent knows " +
 			"nothing of this conversation, so write each task to stand on its " +
 			"own. Label each task with its intent, the kind of task it is " +
-			"(e.g. calendar.read, mail.draft), the same label for the same kind: " +
-			`after two failures of one intent within ${RETRY_HOURS} hours the ` +
-			"harness does not run a third, and you take another way (ask the " +
-			"user, or let it go). The subagents:\n" +
+			"(e.g. calendar.read, mail.draft), the same label for the same kind. " +
+			"The subagents:\n" +
 			`- general: ${GENERAL_DESCRIPTION}\n` +
 			[...subagents]
 				.map(([name, { description }]) => `- ${name}: ${description}`)
@@ -745,23 +734,7 @@ export const createSubagentExtension = ({
 		}),
 		execute: async (args, api, context: Context) => {
 			const isRoot = api.conversationId === ROOT_CONVERSATION_ID;
-			// The root's tasks of an intent that keeps failing do not start.
-			const log = isRoot
-				? await api.snapshot(Log, api.conversationId, context)
-				: undefined;
-			const now = Date.now();
-			const refused: string[] = [];
-			const tasks = args.tasks.filter(({ intent }) => {
-				const failures = tooManyFailures(log?.jobs ?? [], intent, now);
-				if (failures === undefined) return true;
-				refused.push(
-					`Not started: "${intent}" failed ${failures.length} times in the last ${RETRY_HOURS} hours (${failures.map(formatTime).join(", ")}); take another way: ask the user, or let it go.`,
-				);
-				return false;
-			});
-			if (tasks.length === 0) {
-				return { content: [{ type: "text", text: refused.join("\n") }] };
-			}
+			const { tasks } = args;
 			const batch = isRoot ? await turnOf(api, context) : undefined;
 			const job = await api.commit(async (tx) => {
 				const call = await tx.doc(CallDoc, api.taskId);
@@ -814,13 +787,11 @@ export const createSubagentExtension = ({
 				content: [
 					{
 						type: "text",
-						text: [
+						text:
 							`Started ${tasks.length} "${args.agent}" subagent(s) in ` +
-								"the background. Their answers will come to you by themselves; " +
-								"end your turn: after a message from the user, tell them briefly " +
-								"they are on it; after a scheduled prompt, answer NO_REPLY.",
-							...refused,
-						].join("\n"),
+							"the background. Their answers will come to you by themselves; " +
+							"end your turn: after a message from the user, tell them briefly " +
+							"they are on it; after a scheduled prompt, answer NO_REPLY.",
 					},
 				],
 			};
