@@ -14,6 +14,7 @@ import type { Policy, ServerConfig } from "./config.ts";
 import { createOAuthProvider, hasTokens, type TokenStore } from "./oauth.ts";
 
 const CALL_TIMEOUT_MS = 5 * 60_000;
+const END_SESSION_MS = 5_000;
 
 /** How `codemode` scripts call `tool` of `server`. */
 export const toolName = (server: string, tool: string): string =>
@@ -63,11 +64,26 @@ export const createClient = (): Client =>
 export const httpTransport = (
 	config: ServerConfig,
 	authProvider?: OAuthClientProvider,
-) =>
-	new StreamableHTTPClientTransport(config.url, {
+) => {
+	const transport = new StreamableHTTPClientTransport(config.url, {
 		requestInit: { headers: config.headers },
 		authProvider,
 	});
+	// The SDK's close only drops the connection: the server keeps the session,
+	// and what it holds for it (Lightpanda: a browser thread and its pages),
+	// until it is ended. Ending it is best effort: a server that is gone,
+	// refuses or does not answer within a few seconds still lets the client
+	// close, and closing aborts the request still waiting.
+	const close = transport.close.bind(transport);
+	transport.close = async () => {
+		await Promise.race([
+			transport.terminateSession().catch(() => {}),
+			new Promise((resolve) => setTimeout(resolve, END_SESSION_MS).unref()),
+		]);
+		await close();
+	};
+	return transport;
+};
 
 /** The error a call to a server the user has to log in to again throws. */
 export const loginNeeded = (server: string): Error =>
