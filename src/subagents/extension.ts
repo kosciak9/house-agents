@@ -13,7 +13,6 @@ import {
 	LiveDoc,
 	ProviderDoc,
 	type Registry,
-	ROOT_CONVERSATION_ID,
 	section,
 	type TaskId,
 	type TaskRuntime,
@@ -38,8 +37,10 @@ import { intentOf, type Job, Log, logJobs, statusOf } from "./log.ts";
 // Once every one has answered, it hands the answers back to the agent as one
 // input. Every task is standalone, without its parent's transcript. General,
 // the agent's worker, runs on the worker's prompt and model with the root's
-// extensions (memory, skills, delegation) but a codemode of its own: the local
-// tools and the MCP tools of the worker's policy, on connections opened for it.
+// extensions (memory, skills) but a codemode of its own: the local tools and
+// the MCP tools of the worker's policy, on connections opened for it. Only the
+// agent delegates: workers that could passed their whole task on to a worker of
+// their own, over 200 deep.
 // Specialists keep their configured prompt and isolated tool connections.
 //
 // A specialist gets the MCP tools its policy allows, and Lightpanda if it has it, on
@@ -53,8 +54,8 @@ const RUN_EXTENSION = "subagent-run:";
 const MAX_TASKS = 10;
 
 // The tool and its job are linked in one commit, so recovery can await the
-// same nested job rather than spawn a duplicate or lose its eventual answer.
-const CallDoc = defineDoc<{ job: TaskId<string | null> | null }>({
+// same job rather than spawn a duplicate.
+const CallDoc = defineDoc<{ job: TaskId<null> | null }>({
 	kind: "subagent.call",
 	version: 1,
 	scope: "task",
@@ -78,10 +79,12 @@ export const rootExtensions = (registry: Registry): Extension[] =>
 		.installed()
 		.filter((extension) => !extension.name.startsWith(RUN_EXTENSION));
 
-// A worker brings its own codemode; the scratchpad and the wake-ups are the
-// agent's own: a worker is gone before any of its wake-ups would fire.
+// A worker brings its own codemode and does its task itself; the scratchpad and
+// the wake-ups are the agent's own: a worker is gone before any of its wake-ups
+// would fire.
 const NOT_FOR_WORKERS = new Set([
 	"codemode",
+	"subagent",
 	"scratchpad",
 	"scheduler",
 	"subagent-control",
@@ -113,9 +116,7 @@ export const createGeneralRunExtension = (
 					"You read the root assistant's long-term memory and skills, " +
 					"but not its transcript; only the root writes skills. Return " +
 					"a substantive text answer to your parent, not a user-facing " +
-					"acknowledgement, reaction or NO_REPLY. If you delegate, " +
-					"the subagent tool waits for that work before returning; " +
-					"use its answers to finish your own task. File and working-copy " +
+					"acknowledgement, reaction or NO_REPLY. File and working-copy " +
 					"handles (XLSX, DOCX, PPTX) may not survive a process restart; report " +
 					"missing sources explicitly. Return exported fileIds as " +
 					"text, never bytes.",
@@ -168,11 +169,10 @@ type JobState =
 			models?: (string | null)[];
 	  };
 
-const completed = (result: string) =>
-	({
-		status: "terminal",
-		outcome: { status: "completed", result },
-	}) as const;
+const completed = {
+	status: "terminal",
+	outcome: { status: "completed", result: null },
+} as const;
 
 const aborted = {
 	status: "terminal",
@@ -198,24 +198,6 @@ const answerText = (message: AssistantMessage): string =>
 
 const taskTag = (agent: string, intent: string | undefined): string =>
 	`<task agent="${agent}"${intent ? ` intent="${intent.replace(/"/g, "'")}"` : ""}>`;
-
-const report = (
-	agent: string,
-	tasks: string[],
-	answers: string[],
-	root: boolean,
-): string =>
-	[
-		`Every "${agent}" subagent you started has answered; they are done ` +
-			"and gone. " +
-			(root
-				? "The user has not seen their answers: reply to the user with what they asked for, from these answers, or NO_REPLY if they leave nothing worth telling."
-				: "Use these answers to finish your standalone task and report back to your parent."),
-		...tasks.map(
-			(task, index) =>
-				`<task>\n${task}\n</task>\n<answer>\n${answers[index]}\n</answer>`,
-		),
-	].join("\n\n");
 
 // What the root hears once every job of a turn has answered.
 const rootReport = (parts: readonly Part[]): string =>
@@ -294,16 +276,14 @@ export const createSubagentExtension = ({
 		return specialist;
 	};
 
-	// What the root's tasks of `task` did, for the log; a nested job's are left
-	// out, its parent's task covers them.
+	// What the tasks of `task` did, for the log.
 	const logged = async (
 		task: { id: TaskId; input: JobInput },
-		runtime: TaskRuntime<JobInput, JobState, string | null, object>,
+		runtime: TaskRuntime<JobInput, JobState, null, object>,
 		outcomes: readonly Omit<Job, "id" | "intent" | "agent" | "model">[],
 		context: Context,
 		models: readonly (string | null)[] | undefined = task.input.models,
 	): Promise<void> => {
-		if (runtime.conversationId !== ROOT_CONVERSATION_ID) return;
 		const { agent, intents } = task.input;
 		await runtime.commit(async (tx) => {
 			logJobs(
@@ -324,7 +304,7 @@ export const createSubagentExtension = ({
 	// and not at all once its batch is gone.
 	const reportToRoot = async (
 		task: { id: TaskId; input: JobInput },
-		runtime: TaskRuntime<JobInput, JobState, string | null, object>,
+		runtime: TaskRuntime<JobInput, JobState, null, object>,
 		part: Part,
 		context: Context,
 	): Promise<void> => {
@@ -378,14 +358,13 @@ export const createSubagentExtension = ({
 	// batch still reports.
 	const fail = async (
 		task: { id: TaskId; input: JobInput },
-		runtime: TaskRuntime<JobInput, JobState, string | null, object>,
+		runtime: TaskRuntime<JobInput, JobState, null, object>,
 		error: unknown,
 		context: Context,
 	): Promise<void> => {
 		if (runtime.signal.aborted) throw error;
 		const { agent, tasks, intents } = task.input;
 		const answers = tasks.map(() => `(failed: ${errorMessage(error)})`);
-		const isRoot = runtime.conversationId === ROOT_CONVERSATION_ID;
 		await logged(
 			task,
 			runtime,
@@ -398,32 +377,23 @@ export const createSubagentExtension = ({
 			})),
 			context,
 		);
-		if (isRoot)
-			await reportToRoot(
-				task,
-				runtime,
-				{ agent, tasks, answers, intents },
-				context,
-			);
-		await runtime.commit(
-			() => completed(report(agent, tasks, answers, isRoot)),
+		await reportToRoot(
+			task,
+			runtime,
+			{ agent, tasks, answers, intents },
 			context,
 		);
+		await runtime.commit(() => completed, context);
 	};
 
-	// The root's general tasks go through the dispatcher, when there is one; a
+	// General tasks go through the dispatcher, when there is one; a
 	// failure leaves them as the agent wrote them.
 	const dispatchedFor = async (
 		task: { input: JobInput },
-		runtime: TaskRuntime<JobInput, JobState, string | null, object>,
+		runtime: TaskRuntime<JobInput, JobState, null, object>,
 		context: Context,
 	): Promise<Dispatched[] | undefined> => {
-		if (
-			task.input.agent !== "general" ||
-			runtime.conversationId !== ROOT_CONVERSATION_ID
-		) {
-			return undefined;
-		}
+		if (task.input.agent !== "general") return undefined;
 		try {
 			// Imported late: the harness itself is built from these extensions.
 			const { root } = await import("../agent/harness.ts");
@@ -448,7 +418,7 @@ export const createSubagentExtension = ({
 		}
 	};
 
-	const JobTask = defineTask<JobInput, JobState, string | null>({
+	const JobTask = defineTask<JobInput, JobState, null>({
 		name: "subagent.job",
 		version: 1,
 
@@ -662,38 +632,24 @@ export const createSubagentExtension = ({
 					picks,
 				);
 
-				const isRoot = runtime.conversationId === ROOT_CONVERSATION_ID;
-				const result = report(
-					task.input.agent,
-					task.input.tasks,
-					answers,
-					isRoot,
+				await reportToRoot(
+					task,
+					runtime,
+					{
+						agent: task.input.agent,
+						tasks: task.input.tasks,
+						answers,
+						intents: task.input.intents,
+					},
+					context,
 				);
-				if (isRoot) {
-					await reportToRoot(
-						task,
-						runtime,
-						{
-							agent: task.input.agent,
-							tasks: task.input.tasks,
-							answers,
-							intents: task.input.intents,
-						},
-						context,
-					);
-				}
-				// Nested callers receive the report as their tool result, before their
-				// next generation, not as a follow-up after they have already yielded.
-				await runtime.commit(() => completed(result), context);
+				await runtime.commit(() => completed, context);
 			},
 		},
 
 		abort: async (task, runtime, context) => {
 			// Its batch must not wait for it forever; a job of its own just stops.
-			if (
-				runtime.conversationId === ROOT_CONVERSATION_ID &&
-				task.input.batch !== undefined
-			) {
+			if (task.input.batch !== undefined) {
 				const { agent, tasks, intents } = task.input;
 				const answers = tasks.map(() => STOPPED);
 				await reportToRoot(
@@ -719,8 +675,7 @@ export const createSubagentExtension = ({
 			"themselves, together in one later message, once every one is done; " +
 			"don't wait, check or schedule anything for them, and don't do their " +
 			"tasks yourself meanwhile. Until a task answers, subagent_send gives " +
-			"it more to go on and subagent_cancel stops it. When called by a subagent, this tool waits " +
-			"for nested work so it can finish before reporting to its parent. A subagent knows " +
+			"it more to go on and subagent_cancel stops it. A subagent knows " +
 			"nothing of this conversation, so write each task to stand on its " +
 			"own. Label each task with its intent, the kind of task it is " +
 			"(e.g. calendar.read, mail.draft), the same label for the same kind. " +
@@ -762,9 +717,8 @@ export const createSubagentExtension = ({
 			),
 		}),
 		execute: async (args, api, context: Context) => {
-			const isRoot = api.conversationId === ROOT_CONVERSATION_ID;
 			const { tasks } = args;
-			const batch = isRoot ? await turnOf(api, context) : undefined;
+			const batch = await turnOf(api, context);
 			const job = await api.commit(async (tx) => {
 				const call = await tx.doc(CallDoc, api.taskId);
 				if (call.job !== null) return call.job;
@@ -794,24 +748,6 @@ export const createSubagentExtension = ({
 				}
 				return call.job;
 			}, context);
-			// A child must not report a delegation acknowledgement as its final
-			// answer and disappear while its own background jobs are still live.
-			if (!isRoot) {
-				const settled = await api.waitForTask(job, context);
-				return {
-					content: [
-						{
-							type: "text",
-							text:
-								settled.state.outcome.status === "completed"
-									? (settled.state.outcome.result ??
-										"Nested subagents completed without an answer.")
-									: `Nested subagents did not complete: ${settled.state.outcome.status}.`,
-						},
-					],
-					isError: settled.state.outcome.status !== "completed",
-				};
-			}
 			return {
 				content: [
 					{
@@ -927,16 +863,15 @@ const cancelTool = defineTool({
 	name: "subagent_cancel",
 	replay: "safe",
 	description:
-		"Stop a subagent task still running, with whatever it started. Its " +
-		"report comes with the rest of its turn's, this one marked stopped.",
+		"Stop a subagent task still running. Its report comes with the rest of " +
+		"its turn's, this one marked stopped.",
 	parameters: Type.Object({ task: TASK }),
 	execute: async ({ task }, api, context) => {
 		const found = await findTask(task, api, context);
 		if (found.status !== "running") return notRunning(task, found);
 		const handle = await api.conversation(found.conversation, context);
 		if (!handle) return notRunning(task, { status: "answered" });
-		// Its nested subagents run in the background and stop with it.
-		await handle.abort(context, { background: true });
+		await handle.abort(context);
 		return text(`Task ${task} stopped.`);
 	},
 });
