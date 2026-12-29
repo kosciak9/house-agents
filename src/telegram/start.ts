@@ -115,10 +115,14 @@ export const startTelegram = async ({ mcp }: { mcp: Mcp }): Promise<void> => {
 		chat.command(command, ...handlers);
 	}
 	chat.callbackQuery(/^diagnostics-memory:/, handleDiagnosticsMemoryCallback);
-	await bot.api.setMyCommands(
-		commands.map(({ command, description }) => ({ command, description })),
-		{ scope: { type: "chat", chat_id: chatId } },
-	);
+	// Only the menu: Telegram keeps the last one, and the bot neither waits for it
+	// nor fails without it.
+	void bot.api
+		.setMyCommands(
+			commands.map(({ command, description }) => ({ command, description })),
+			{ scope: { type: "chat", chat_id: chatId } },
+		)
+		.catch((error) => console.error("Setting the command menu failed:", error));
 	chat.on(
 		"message:text",
 		takeSecretAnswer,
