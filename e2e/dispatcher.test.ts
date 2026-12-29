@@ -1,6 +1,7 @@
 // Contract: with a dispatcher (`config.worker.dispatcher`), the agent's general
 // task reaches its worker as the dispatcher wrote it, not as the agent asked;
-// an answer the harness cannot read leaves the task as the agent wrote it. The
+// an answer the harness cannot read leaves the task as the agent wrote it, and
+// a worker has no subagents of its own to pass its task on to. The
 // scripted model (`e2e/scripted-model.ts`) answers as the agent, as the
 // dispatcher (its prompt is a script) and as the worker (each brief is one),
 // so this tests the harness, not a model's judgement.
@@ -26,6 +27,8 @@ const runId = Date.now().toString(36).toUpperCase();
 // What the worker says when it gets the dispatcher's brief, and its own task.
 const briefed = `BRIEFED-${runId}`;
 const asked = `ASKED-${runId}`;
+const nested = `NESTED-${runId}`;
+const NO_TOOL = "Tool subagent is not available";
 
 const directory = mkdtempSync(path.join(tmpdir(), "e2e-dispatcher-"));
 
@@ -112,4 +115,24 @@ test("dispatcher: briefs the workers", { timeout: 3 * MINUTE }, async (t) => {
 			);
 		},
 	);
+
+	await t.test("a worker does its task itself", async () => {
+		// Two tasks again, so the worker follows this script, not the brief.
+		await delegate(
+			[
+				{
+					intent: "e2e.dispatch",
+					task: script(
+						call("subagent", {
+							agent: "general",
+							tasks: [{ intent: "e2e.nested", task: script(say(nested)) }],
+						}),
+						say(`Status: done\n{{match:(?<=\\[error\\] )${NO_TOOL}}}`),
+					),
+				},
+				{ intent: "e2e.dispatch", task: script(say("Status: done")) },
+			],
+			NO_TOOL,
+		);
+	});
 });

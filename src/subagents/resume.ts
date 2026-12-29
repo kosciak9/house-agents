@@ -18,7 +18,6 @@ export const refreshGeneralSubagents = async (
 	context: Context,
 ): Promise<void> => {
 	const { tasks } = await harness.inspect(context);
-	const { model, prompt } = general();
 	const extensions = generalExtensions(registry);
 	for (const { record } of tasks) {
 		if (record.kind !== "subagent.job") continue;
@@ -30,7 +29,8 @@ export const refreshGeneralSubagents = async (
 			input.agent !== "general"
 		)
 			continue;
-		if (record.state.status !== "running") continue;
+		// Opening the harness left the running ones pending.
+		if (record.state.status !== "pending") continue;
 		const checkpoint = record.state.checkpoint;
 		if (
 			typeof checkpoint !== "object" ||
@@ -40,12 +40,16 @@ export const refreshGeneralSubagents = async (
 			!Array.isArray(checkpoint.conversations)
 		)
 			continue;
-		for (const id of checkpoint.conversations) {
+		const picks = (checkpoint.models ?? input.models) as
+			| (string | null)[]
+			| undefined;
+		for (const [index, id] of checkpoint.conversations.entries()) {
 			if (!isConversationId(id)) continue;
 			const conversation = await harness.conversation(id, context);
 			if (!conversation) continue;
 			const extension = createGeneralRunExtension(conversation.id);
 			registry.install(extension);
+			const { model, prompt } = general(picks?.[index]);
 			await conversation.configure(
 				{
 					...modelSettings(model),
