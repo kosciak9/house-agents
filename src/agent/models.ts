@@ -26,6 +26,18 @@ const withWindow = <M extends { id: string; contextWindow?: number }>(
 // sibling's entry under its own id, at its own price.
 const OPENROUTER_ADDED = [
 	{
+		sibling: "anthropic/claude-opus-5.5",
+		id: "anthropic/claude-opus-5.6",
+		name: "Anthropic: Claude Opus 5.6",
+		cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+	},
+	{
+		sibling: "anthropic/claude-sonnet-5.5",
+		id: "anthropic/claude-sonnet-5.6",
+		name: "Anthropic: Claude Sonnet 5.6",
+		cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+	},
+	{
 		sibling: "anthropic/claude-sonnet-5.5",
 		id: "anthropic/claude-haiku-5.5",
 		name: "Anthropic: Claude Haiku 5.5",
