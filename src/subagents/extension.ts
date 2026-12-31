@@ -1,15 +1,22 @@
 import type { Context } from "@earendil-works/chord";
-import { type AssistantMessage, Type } from "@earendil-works/pi-ai";
+import {
+	type AssistantMessage,
+	getCurrentTools,
+	Type,
+} from "@earendil-works/pi-ai";
 import type { CodemodeTool } from "@earendil-works/pi-codemode";
 import {
 	type ConversationId,
 	configure,
+	type DocumentReader,
 	defineDoc,
 	defineExtension,
 	defineTask,
 	defineTool,
 	type EntryId,
 	type Extension,
+	GenerationTask,
+	hook,
 	LiveDoc,
 	ProviderDoc,
 	type Registry,
@@ -17,16 +24,20 @@ import {
 	type TaskId,
 	type TaskRuntime,
 	type ToolExecutionApi,
+	ToolTask,
+	UsageDoc,
 } from "@earendil-works/pi-durable";
 
 import { localTools } from "../agent/local-tools.ts";
 import { PromptFirstExtension } from "../agent/prompt-first.ts";
 import { createCodemodeTool } from "../codemode/tool.ts";
-import { modelSettings } from "../config.ts";
+import { config, modelSettings } from "../config.ts";
 import { connectLightpanda } from "../lightpanda/connect.ts";
 import { type Connection, connectServers } from "../mcp/client.ts";
 import { type ServerConfig, workerPolicy } from "../mcp/config.ts";
 import type { TokenStore } from "../mcp/oauth.ts";
+import { TIME_ZONE } from "../scheduler/schedules.ts";
+import { fromWall, toWall } from "../scheduler/wall.ts";
 import { general, type SubagentConfig, workerModels } from "./config.ts";
 import { type Dispatched, dispatch } from "./dispatcher.ts";
 import { intentOf, type Job, Log, logJobs, statusOf } from "./log.ts";
@@ -95,6 +106,63 @@ const NOT_FOR_WORKERS = new Set([
 export const generalExtensions = (registry: Registry): Extension[] =>
 	rootExtensions(registry).filter(({ name }) => !NOT_FOR_WORKERS.has(name));
 
+/** A general worker's spend so far in its own conversation, from its ledger. */
+const conversationSpend = async (
+	reader: DocumentReader,
+	conversation: ConversationId,
+	context: Context,
+): Promise<number> => {
+	const usage = await reader.snapshot(UsageDoc, conversation, context);
+	if (!usage) return 0;
+	return [...Object.values(usage.models), ...Object.values(usage.tools)].reduce(
+		(sum, entry) => sum + (entry?.cost?.total ?? 0),
+		0,
+	);
+};
+
+/**
+ * The `taskUsd` limit as hooks: once the worker's own conversation has
+ * spent the limit, its tools are blocked and it is told to answer now
+ * with what it has; the next request also carries every tool removed,
+ * so that answer is final and without tools rather than another round
+ * of blocked calls. Installed only on a general worker's extension, so
+ * neither the root nor specialists are affected.
+ */
+const taskLimitHooks = () => {
+	const taskUsd = config().worker?.limits?.taskUsd;
+	if (taskUsd === undefined) return [];
+	return [
+		hook(ToolTask, {
+			beforeTool: async (_call, api, context) => {
+				const spent = await conversationSpend(api, api.conversationId, context);
+				if (spent < taskUsd) return undefined;
+				return {
+					block: `This task has spent $${spent.toFixed(2)} of its $${taskUsd} budget, so no more tools run. Answer now with what you have, opening with "Status: partial".`,
+				};
+			},
+		}),
+		hook(GenerationTask, {
+			beforeRequest: async ({ messages }, api, context) => {
+				const spent = await conversationSpend(api, api.conversationId, context);
+				if (spent < taskUsd) return undefined;
+				const available = getCurrentTools(messages);
+				if (available.length === 0) return undefined;
+				return {
+					messages: [
+						...messages,
+						{
+							role: "system",
+							content: `This task has spent $${spent.toFixed(2)} of its $${taskUsd} budget, so tools are no longer available. Answer now with what you have, opening with "Status: partial".`,
+							toolsRemoved: available.map(({ name }) => ({ name })),
+							timestamp: Date.now(),
+						},
+					],
+				};
+			},
+		}),
+	];
+};
+
 /**
  * A worker's own extension, with its codemode over `tools`; installed again,
  * with the local tools only, before resuming an interrupted general
@@ -106,6 +174,7 @@ export const createGeneralRunExtension = (
 ) =>
 	defineExtension({
 		name: `${RUN_EXTENSION}${conversation}`,
+		hooks: taskLimitHooks(),
 		tools: [createCodemodeTool(tools)],
 		sections: [
 			section(
@@ -141,6 +210,8 @@ type Part = {
 	tasks: string[];
 	answers: string[];
 	intents?: string[];
+	/** Shown once in the report, e.g. the dayUsd default-model note. */
+	note?: string;
 };
 
 // The root's jobs by the turn that started them, with each one's answers once
@@ -168,6 +239,8 @@ type JobState =
 			 */
 			briefs?: (string | null)[];
 			models?: (string | null)[];
+			/** The day's worker spend reached `dayUsd`: tasks ran on the default model. */
+			dayLimited?: boolean;
 	  };
 
 const completed = {
@@ -211,6 +284,9 @@ const rootReport = (parts: readonly Part[]): string =>
 					`${taskTag(agent, intents?.[index])}\n${task}\n</task>\n<answer>\n${answers[index]}\n</answer>`,
 			),
 		),
+		// At the end, so the note never pushes the answers out of the
+		// first 400 characters the guard's transcript keeps of a report.
+		...parts.flatMap(({ note }) => (note ? [note] : [])),
 	].join("\n\n");
 
 // The input that started the root's turn which made the tool call `taskId`:
@@ -362,17 +438,28 @@ export const createSubagentExtension = ({
 		runtime: TaskRuntime<JobInput, JobState, null, object>,
 		error: unknown,
 		context: Context,
+		conversations?: readonly ConversationId[],
 	): Promise<void> => {
 		if (runtime.signal.aborted) throw error;
 		const { agent, tasks, intents } = task.input;
 		const answers = tasks.map(() => `(failed: ${errorMessage(error)})`);
+		// What a conversation already spent stays in the log (for dayUsd)
+		// even when the job fails before it could answer.
+		const costs = await Promise.all(
+			tasks.map(async (_task, index) => {
+				const conversation = conversations?.[index];
+				return conversation
+					? conversationSpend(runtime, conversation, context).catch(() => 0)
+					: 0;
+			}),
+		);
 		await logged(
 			task,
 			runtime,
-			tasks.map(() => ({
+			tasks.map((_task, index) => ({
 				at: Date.now(),
 				status: "failed",
-				cost: 0,
+				cost: costs[index] ?? 0,
 				seconds: 0,
 				tools: [],
 			})),
@@ -441,6 +528,30 @@ export const createSubagentExtension = ({
 					answer ? answer.model : (task.input.models?.[index] ?? null),
 				);
 				const picks = dispatchedPicks ?? task.input.models;
+				// dayUsd: once the day's logged worker spend (in TIME_ZONE) reaches
+				// the limit, general tasks run on the default model whatever was
+				// picked. The dispatcher itself still ran above.
+				const dayUsd = config().worker?.limits?.dayUsd;
+				let dayLimited = false;
+				let effectivePicks = picks;
+				if (dayUsd !== undefined && task.input.agent === "general") {
+					const log = await runtime.snapshot(
+						Log,
+						runtime.conversationId,
+						context,
+					);
+					const midnight = fromWall(
+						`${toWall(Date.now(), TIME_ZONE).slice(0, 10)} 00:00`,
+						TIME_ZONE,
+					);
+					const spentToday = (log?.jobs ?? [])
+						.filter((job) => job.at >= midnight)
+						.reduce((sum, job) => sum + job.cost, 0);
+					if (spentToday >= dayUsd) {
+						dayLimited = true;
+						effectivePicks = task.input.tasks.map(() => null);
+					}
+				}
 				await runtime.commit(async (tx) => {
 					const conversations: ConversationId[] = [];
 					for (const [index] of task.input.tasks.entries()) {
@@ -454,7 +565,7 @@ export const createSubagentExtension = ({
 						await configure(tx, id, {
 							...modelSettings(
 								task.input.agent === "general"
-									? general(picks?.[index]).model
+									? general(effectivePicks?.[index]).model
 									: subagent.model,
 							),
 							instructions: subagent.prompt,
@@ -474,8 +585,10 @@ export const createSubagentExtension = ({
 							...(dispatched &&
 								dispatchedPicks && {
 									briefs: dispatched.map((answer) => answer?.brief ?? null),
-									models: dispatchedPicks,
+									models: dayLimited ? effectivePicks : dispatchedPicks,
 								}),
+							...(!dispatched && dayLimited && { models: effectivePicks }),
+							...(dayLimited && { dayLimited: true }),
 						},
 					};
 				}, context);
@@ -486,7 +599,13 @@ export const createSubagentExtension = ({
 				try {
 					subagent = agentConfig(task.input.agent);
 				} catch (error) {
-					await fail(task, runtime, error, context);
+					await fail(
+						task,
+						runtime,
+						error,
+						context,
+						task.state.checkpoint.conversations,
+					);
 					return;
 				}
 				const specialist = subagents.get(task.input.agent);
@@ -508,9 +627,13 @@ export const createSubagentExtension = ({
 					const run = { name: `${RUN_EXTENSION}${conversation}` };
 					// The MCP tools its scripts call, for the log.
 					const used = new Set<string>();
-					const failed = (reason: string) => ({
+					const failed = async (reason: string) => ({
 						text: `(failed: ${reason})`,
-						cost: 0,
+						// The ledger knows what the conversation spent even when
+						// it ends in an error, so dayUsd does not miss it.
+						cost: await conversationSpend(runtime, conversation, context).catch(
+							() => 0,
+						),
 						tools: [...used],
 					});
 					try {
@@ -577,7 +700,7 @@ export const createSubagentExtension = ({
 							// run after this answer; the last answer is the one to report.
 							await handle.waitForIdle(context);
 						} else if (settled.reason !== "aborted") {
-							return failed(settled.reason);
+							return await failed(settled.reason);
 						}
 						// From now on its answer is taken: no message reaches it.
 						await runtime.memo(answeredMemo(index), true, context);
@@ -590,19 +713,18 @@ export const createSubagentExtension = ({
 						const stopped = last?.role !== "assistant";
 						return {
 							text: stopped ? STOPPED : answerText(last),
-							cost: messages.reduce(
-								(sum, message) =>
-									sum +
-									(message.role === "assistant"
-										? (message.usage?.cost?.total ?? 0)
-										: 0),
-								0,
-							),
+							// The ledger, as on the error path, so paid tools
+							// count the same in both.
+							cost: await conversationSpend(
+								runtime,
+								conversation,
+								context,
+							).catch(() => 0),
 							tools: [...used],
 						};
 					} catch (error) {
 						if (runtime.signal.aborted) throw error;
-						return failed(errorMessage(error));
+						return await failed(errorMessage(error));
 					} finally {
 						registry.uninstall(run);
 						await Promise.allSettled(connections.map(({ close }) => close()));
@@ -633,6 +755,12 @@ export const createSubagentExtension = ({
 					picks,
 				);
 
+				const dayLimited = task.state.checkpoint.dayLimited ?? false;
+				const dayUsd = config().worker?.limits?.dayUsd;
+				const note =
+					dayLimited && dayUsd !== undefined
+						? `Note: today's general-worker spend has reached the dayUsd limit ($${dayUsd}), so this job ran on the default worker model.`
+						: undefined;
 				await reportToRoot(
 					task,
 					runtime,
@@ -641,6 +769,7 @@ export const createSubagentExtension = ({
 						tasks: task.input.tasks,
 						answers,
 						intents: task.input.intents,
+						...(note && { note }),
 					},
 					context,
 				);

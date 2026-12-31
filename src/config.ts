@@ -224,6 +224,13 @@ export type Config = {
 		 * retro learns which fits which kind of task from the day's tasks.
 		 */
 		models?: Record<string, { model: Model; description: string }>;
+		/**
+		 * Spend limits in dollars at list prices: `taskUsd` blocks a general
+		 * worker's tools once its own conversation has spent that much;
+		 * `dayUsd` runs the day's later general tasks on the default model
+		 * once the day's logged worker spend reaches it.
+		 */
+		limits?: { taskUsd?: number; dayUsd?: number };
 		/** What it may use of the MCP servers; the agent's `mcp` by default. */
 		mcp?: McpPolicy;
 		/**
@@ -357,6 +364,22 @@ export const useConfig = (value: Config): void => {
 				(typeof value.worker.prompt !== "string" || !value.worker.prompt)))
 	) {
 		throw new Error("config.worker must be an object with a non-empty prompt");
+	}
+	const limits = value.worker?.limits;
+	if (
+		limits !== undefined &&
+		(typeof limits !== "object" ||
+			limits === null ||
+			Array.isArray(limits) ||
+			!Object.values(limits).every(
+				(limit) =>
+					limit === undefined ||
+					(typeof limit === "number" && Number.isFinite(limit) && limit > 0),
+			))
+	) {
+		throw new Error(
+			"config.worker.limits needs positive taskUsd and/or dayUsd numbers",
+		);
 	}
 	const dispatcher = value.worker?.dispatcher;
 	if (

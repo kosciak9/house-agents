@@ -10,6 +10,7 @@
 import { appendFileSync } from "node:fs";
 import {
 	type AssistantMessage,
+	createAssistantMessageEventStream,
 	createFauxCore,
 	createProvider,
 	fauxAssistantMessage,
@@ -26,7 +27,14 @@ import type { Model } from "../src/index.ts";
 export const SCRIPTED_MODEL: Model = { provider: "e2e", modelId: "scripted" };
 
 /** A model that always refuses with a durable budget error. */
+
 export const FAILING_MODEL: Model = { provider: "e2e", modelId: "failing" };
+
+/** A scripted model whose every answer costs $1 at list prices. */
+export const COSTLY_MODEL: Model = { provider: "e2e", modelId: "costly" };
+
+/** What one COSTLY_MODEL answer costs, in dollars. */
+export const COSTLY_ANSWER_USD = 1;
 
 // In a final text, `{{result}}` stands for the text of the last tool result
 // and `{{match:<regex>}}` for the newest match of the regex in the
@@ -125,7 +133,11 @@ const answer = ({ messages }: TranscriptContext): AssistantMessage => {
 const options = {
 	api: "e2e-scripted",
 	provider: SCRIPTED_MODEL.provider,
-	models: [{ id: SCRIPTED_MODEL.modelId }, { id: FAILING_MODEL.modelId }],
+	models: [
+		{ id: SCRIPTED_MODEL.modelId },
+		{ id: FAILING_MODEL.modelId },
+		{ id: COSTLY_MODEL.modelId },
+	],
 };
 
 /** The scripted model's provider, for the agent's `config.providers`. */
@@ -148,8 +160,27 @@ export const scriptedProvider = (): Provider => {
 			]);
 			return core.stream(model, context, streamOptions);
 		}
+		const costly = model.id === COSTLY_MODEL.modelId;
+		if (costly) {
+			const calls = process.env.E2E_COSTLY_CALLS_FILE;
+			if (calls) appendFileSync(calls, "call\n");
+		}
 		core.setResponses([answer(context)]);
-		return core.stream(model, context, streamOptions);
+		const inner = core.stream(model, context, streamOptions);
+		if (!costly) return inner;
+		// The faux core estimates usage itself, at $0; put the list price
+		// back on the final message so the harness's ledger records it.
+		const outer = createAssistantMessageEventStream();
+		void (async () => {
+			for await (const event of inner) {
+				if (event.type === "done") {
+					event.message.usage.cost.total = COSTLY_ANSWER_USD;
+					event.message.usage.cost.input = COSTLY_ANSWER_USD;
+				}
+				outer.push(event);
+			}
+		})();
+		return outer;
 	};
 	return createProvider({
 		id: SCRIPTED_MODEL.provider,
