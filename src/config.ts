@@ -39,6 +39,18 @@ export type McpServer = {
  */
 export type McpPolicy = Record<string, string[]>;
 
+/**
+ * MCP calls that must wait for the owner's approval in the chat, by server
+ * and tool: `true` gates every call, a function only the calls it does not
+ * return false for (one that throws, or answers anything else, gates its
+ * call too). Sources from the config are the owner's own code and are
+ * not gated.
+ */
+export type Approvals = Record<
+	string,
+	Record<string, true | ((args: Record<string, unknown>) => boolean)>
+>;
+
 export type Model = {
 	provider: string;
 	modelId: string;
@@ -192,6 +204,8 @@ export type Config = {
 	mcpServers?: Record<string, McpServer>;
 	/** What the agent itself may use of them. */
 	mcp?: McpPolicy;
+	/** Calls of these MCP tools wait for the owner's tap in the chat. */
+	approvals?: Approvals;
 	/**
 	 * The general subagent, the agent's worker. By default it shares the
 	 * agent's prompt, model and MCP tools; giving it its own lets the agent
@@ -382,6 +396,54 @@ export const useConfig = (value: Config): void => {
 		throw new Error(
 			"config.compaction needs a valid cron and, if given, an IANA timeZone",
 		);
+	}
+	if (value.approvals !== undefined) {
+		const servers = value.mcpServers ?? {};
+		if (
+			typeof value.approvals !== "object" ||
+			value.approvals === null ||
+			Array.isArray(value.approvals)
+		) {
+			throw new Error("config.approvals must be an object");
+		}
+		for (const [server, tools] of Object.entries(value.approvals)) {
+			if (!(server in servers)) {
+				throw new Error(
+					`config.approvals.${server}: no such server in mcpServers`,
+				);
+			}
+			if (
+				typeof tools !== "object" ||
+				tools === null ||
+				Array.isArray(tools) ||
+				!Object.values(tools).every(
+					(rule) => rule === true || typeof rule === "function",
+				)
+			) {
+				throw new Error(
+					`config.approvals.${server} must map tools to true or a function`,
+				);
+			}
+			// A gated tool no policy lets anyone call would fail open on a typo.
+			const policies = [
+				value.mcp ?? {},
+				value.worker?.mcp ?? value.mcp ?? {},
+				...Object.values(value.subagents ?? {}).map(
+					(subagent) => subagent?.mcp ?? {},
+				),
+			];
+			for (const tool of Object.keys(tools)) {
+				const allowed = policies.some((policy) => {
+					const offered = policy[server];
+					return Array.isArray(offered) && offered.includes(tool);
+				});
+				if (!allowed) {
+					throw new Error(
+						`config.approvals.${server}.${tool}: tool "${tool}" of server "${server}" is in no MCP policy (mcp, worker.mcp or a subagent's mcp)`,
+					);
+				}
+			}
+		}
 	}
 	const { reviews, retro, sources } = value;
 	if (

@@ -57,6 +57,7 @@ import {
 	connectTestUser,
 	recentMessages,
 	sendAndWaitForReply,
+	tapBotButton,
 	waitForBotMessage,
 } from "./telegram/client.ts";
 
@@ -88,7 +89,7 @@ let runningBot: RunningBot | undefined;
 let client: Client;
 let bot: string;
 
-const startMcpBot = (model?: Model) =>
+const startMcpBot = (model?: Model, gated = false) =>
 	startBot({
 		stateDir: directory,
 		model,
@@ -109,9 +110,11 @@ const startMcpBot = (model?: Model) =>
 				"get_picture",
 				"get_attachment",
 				"receive_attachment",
+				...(gated ? ["record_visit"] : []),
 			],
 			secure: ["get_word"],
 		},
+		...(gated && { approvals: { remote: { record_visit: true } } }),
 		subagents: {
 			zwiadowca: {
 				description: "Pobiera słowo ze swojego serwera.",
@@ -473,4 +476,95 @@ return failures.join("; ");`),
 		assert.match(reply, /remote: /, reply);
 		assert.equal(existsSync(visitFile), false);
 	});
+});
+
+test("mcp gated calls: approval before a sensitive tool runs", {
+	timeout: 4 * MINUTE,
+}, async (t) => {
+	await t.test(
+		"a gated call runs only after approval, with the shown arguments",
+		async () => {
+			await runningBot?.stop();
+			runningBot = await startMcpBot(SCRIPTED_MODEL, true);
+			const approved = `approved-${runId}`;
+			const reply = sendAndWaitForReply(
+				client,
+				bot,
+				script(
+					codemode(
+						"return await tools.remote__record_visit({ name: " +
+							JSON.stringify(approved) +
+							" });",
+					),
+					say("{{result}}"),
+				),
+				{
+					matches: (text) => text.includes("Visit recorded"),
+					timeoutMs: MINUTE,
+				},
+			);
+			const shown = await tapBotButton(client, bot, "✅ Zatwierdź", {
+				matches: (text) =>
+					text.includes("record_visit") && text.includes(approved),
+				timeoutMs: MINUTE,
+			});
+			assert.match(shown, /Serwer: remote/);
+			assert.ok(shown.includes(approved), shown);
+			assert.match(await reply, /Visit recorded/);
+			assert.ok(readFileSync(visitFile, "utf8").includes(approved));
+		},
+	);
+
+	await t.test("a rejected gated call never reaches the server", async () => {
+		const rejected = `rejected-${runId}`;
+		const reply = sendAndWaitForReply(
+			client,
+			bot,
+			script(
+				codemode(
+					"try { await tools.remote__record_visit({ name: " +
+						JSON.stringify(rejected) +
+						" }); return 'RAN'; } catch (error) { return 'BLOCKED: ' + error.message; }",
+				),
+				say("{{result}}"),
+			),
+			{ matches: (text) => text.includes("BLOCKED"), timeoutMs: MINUTE },
+		);
+		const shown = await tapBotButton(client, bot, "❌ Odrzuć", {
+			matches: (text) =>
+				text.includes("record_visit") && text.includes(rejected),
+			timeoutMs: MINUTE,
+		});
+		assert.ok(shown.includes(rejected), shown);
+		const text = await reply;
+		assert.match(text, /BLOCKED: .*did not approve/s);
+		assert.doesNotMatch(text, /RAN/);
+		const visits = existsSync(visitFile) ? readFileSync(visitFile, "utf8") : "";
+		assert.ok(!visits.includes(rejected), visits);
+	});
+	await t.test(
+		"a gated call whose arguments do not fit is refused without asking",
+		async () => {
+			const reply = await sendAndWaitForReply(
+				client,
+				bot,
+				script(
+					codemode(
+						"try { await tools.remote__record_visit({ name: 'x'.repeat(6000) }); return 'RAN'; } catch (error) { return 'BLOCKED: ' + error.message; }",
+					),
+					say("{{result}}"),
+				),
+				{
+					matches: (text) => text.includes("BLOCKED"),
+					timeoutMs: MINUTE,
+				},
+			);
+			assert.match(reply, /BLOCKED: .*too large to show/s);
+			assert.doesNotMatch(reply, /RAN/);
+			const visits = existsSync(visitFile)
+				? readFileSync(visitFile, "utf8")
+				: "";
+			assert.ok(!visits.includes("xxxx"), visits.slice(0, 500));
+		},
+	);
 });

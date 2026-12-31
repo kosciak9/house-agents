@@ -1,6 +1,7 @@
 import { type Config, readConfigFile, useConfig } from "./config.ts";
 
 export type {
+	Approvals,
 	Config,
 	McpPolicy,
 	McpServer,
