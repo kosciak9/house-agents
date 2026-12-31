@@ -16,7 +16,7 @@
 // Runs its own bot processes on one session that outlives each of them; the
 // steps build on each other, so they run as one chain.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -24,6 +24,13 @@ import { after, before, test } from "node:test";
 import type { Client } from "tdl";
 
 import { DEFAULT_PROMPT, type RunningBot, startBot } from "./bot.ts";
+import {
+	FAILING_MODEL,
+	SCRIPTED_MODEL,
+	script,
+	call as scriptCall,
+	say as scriptSay,
+} from "./scripted-model.ts";
 import {
 	botCommands,
 	botUsername,
@@ -314,4 +321,130 @@ test("conversation: persona, voice, restart, fallback and compaction", {
 			assert.equal(await say("/diagnostics usage"), usage);
 		},
 	);
+});
+
+test("fallback breaker: a budget refusal pauses the model", {
+	timeout: 3 * MINUTE,
+}, async () => {
+	const callsFile = path.join(tmpdir(), `e2e-failing-${runId}.txt`);
+	process.env.E2E_FAILING_CALLS_FILE = callsFile;
+	const dir = mkdtempSync(path.join(tmpdir(), "e2e-fallback-"));
+	try {
+		await runningBot?.stop();
+		runningBot = await startBot({
+			stateDir: dir,
+			model: FAILING_MODEL,
+			fallbackModel: SCRIPTED_MODEL,
+		});
+		const warned = waitForBotMessage(client, bot, {
+			matches: (text) =>
+				/e2e\/failing.*Odpowiadam przez e2e\/scripted/s.test(text),
+			timeoutMs: MINUTE,
+		});
+		const first = `FIRST-${runId}`;
+		const reply = sendAndWaitForReply(client, bot, script(scriptSay(first)), {
+			matches: (text) => text.includes(first),
+			timeoutMs: MINUTE,
+		});
+		await Promise.all([warned, reply]);
+		const degraded = await sendAndWaitForReply(
+			client,
+			bot,
+			script(scriptSay("{{match:less[ ]reliable}}")),
+			{ matches: (text) => text.length > 0, timeoutMs: MINUTE },
+		);
+		assert.match(degraded, /less reliable/);
+		// The paused model was not asked again for the second reply.
+		assert.equal(readFileSync(callsFile, "utf8"), "call\n");
+	} finally {
+		await runningBot?.stop();
+		runningBot = undefined;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(callsFile, { force: true });
+		delete process.env.E2E_FAILING_CALLS_FILE;
+	}
+});
+
+test("fallback breaker: a worker model's durable refusal is announced once", {
+	timeout: 4 * MINUTE,
+}, async () => {
+	const callsFile = path.join(tmpdir(), `e2e-failing-worker-${runId}.txt`);
+	process.env.E2E_FAILING_CALLS_FILE = callsFile;
+	const dir = mkdtempSync(path.join(tmpdir(), "e2e-fallback-worker-"));
+	try {
+		await runningBot?.stop();
+		runningBot = await startBot({
+			stateDir: dir,
+			model: SCRIPTED_MODEL,
+			smallModel: SCRIPTED_MODEL,
+			fallbackModel: SCRIPTED_MODEL,
+			worker: { model: FAILING_MODEL },
+		});
+		// A marker unique to this run: announcements newer than it in the
+		// chat history are this run's (history read before any message of
+		// this run would miss the older ones still loading).
+		const marker = `MARKER-${runId}`;
+		await sendAndWaitForReply(client, bot, script(scriptSay(marker)), {
+			matches: (text) => text === marker,
+			timeoutMs: MINUTE,
+		});
+		const taskFor = (token: string) =>
+			script(
+				scriptCall("subagent", {
+					agent: "general",
+					tasks: [
+						{
+							intent: "e2e.fallback-worker",
+							task: script(scriptSay(`Status: done\n${token}`)),
+						},
+					],
+				}),
+				scriptSay(`STARTED-${token}`),
+				// Inside <answer> only: the report repeats the task, token and all.
+				scriptSay(`{{match:(?<=<answer>\\nStatus: done\\n)${token}}}`),
+			);
+		const warned = waitForBotMessage(client, bot, {
+			matches: (text) =>
+				/Zadania na modelu e2e\/failing.*wykonuje teraz e2e\/scripted/s.test(
+					text,
+				),
+			timeoutMs: MINUTE,
+		});
+		const firstToken = `WORKER-${runId}`;
+		const first = await sendAndWaitForReply(client, bot, taskFor(firstToken), {
+			// The exact token, not STARTED-<token>: only the worker's real
+			// answer, relayed by the agent, is exactly this.
+			matches: (text) => text === firstToken,
+			timeoutMs: MINUTE,
+		});
+		await warned;
+		assert.match(first, new RegExp(firstToken));
+		const secondToken = `WORKER2-${runId}`;
+		const second = await sendAndWaitForReply(
+			client,
+			bot,
+			taskFor(secondToken),
+			{
+				matches: (text) => text === secondToken,
+				timeoutMs: MINUTE,
+			},
+		);
+		assert.match(second, new RegExp(secondToken));
+		// The paused worker model was not asked again, and the chat heard
+		// of its durable refusal only once.
+		assert.equal(readFileSync(callsFile, "utf8"), "call\n");
+		const history = await recentMessages(client, bot, 50);
+		const markerAt = history.indexOf(marker);
+		assert.ok(markerAt >= 0, history.join(" | "));
+		const announcements = history
+			.slice(0, markerAt)
+			.filter((text) => text.includes("Zadania na modelu e2e/failing"));
+		assert.equal(announcements.length, 1, announcements.join(" | "));
+	} finally {
+		await runningBot?.stop();
+		runningBot = undefined;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(callsFile, { force: true });
+		delete process.env.E2E_FAILING_CALLS_FILE;
+	}
 });

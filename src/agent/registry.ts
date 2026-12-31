@@ -14,6 +14,7 @@ import {
 } from "../subagents/extension.ts";
 import { publishProgress } from "../telegram/progress.ts";
 import { ClockExtension } from "./clock.ts";
+import { DegradedExtension } from "./fallback.ts";
 import { memory } from "./memory.ts";
 import { PromptFirstExtension } from "./prompt-first.ts";
 
@@ -22,6 +23,7 @@ import { PromptFirstExtension } from "./prompt-first.ts";
 export const registry = createRegistry();
 registry.install(PromptFirstExtension);
 registry.install(ClockExtension);
+registry.install(DegradedExtension);
 registry.install(memory.extension);
 registry.install(EndingsExtension);
 registry.install(SchedulerExtension);
