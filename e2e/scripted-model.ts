@@ -6,6 +6,8 @@
 // run out and the model answers NO_REPLY. Later messages that are no script,
 // e.g. a subagent's report, continue the last script. Scheduled prompts and
 // subagent tasks may be scripts too.
+
+import { appendFileSync } from "node:fs";
 import {
 	type AssistantMessage,
 	createFauxCore,
@@ -22,6 +24,9 @@ import {
 import type { Model } from "../src/index.ts";
 
 export const SCRIPTED_MODEL: Model = { provider: "e2e", modelId: "scripted" };
+
+/** A model that always refuses with a durable budget error. */
+export const FAILING_MODEL: Model = { provider: "e2e", modelId: "failing" };
 
 // In a final text, `{{result}}` stands for the text of the last tool result
 // and `{{match:<regex>}}` for the newest match of the regex in the
@@ -120,7 +125,7 @@ const answer = ({ messages }: TranscriptContext): AssistantMessage => {
 const options = {
 	api: "e2e-scripted",
 	provider: SCRIPTED_MODEL.provider,
-	models: [{ id: SCRIPTED_MODEL.modelId }],
+	models: [{ id: SCRIPTED_MODEL.modelId }, { id: FAILING_MODEL.modelId }],
 };
 
 /** The scripted model's provider, for the agent's `config.providers`. */
@@ -132,6 +137,17 @@ export const scriptedProvider = (): Provider => {
 		streamOptions?: SimpleStreamOptions,
 	) => {
 		const core = createFauxCore(options);
+		if (model.id === FAILING_MODEL.modelId) {
+			const calls = process.env.E2E_FAILING_CALLS_FILE;
+			if (calls) appendFileSync(calls, "call\n");
+			core.setResponses([
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "403 Workspace monthly budget of $10.00 exceeded",
+				}),
+			]);
+			return core.stream(model, context, streamOptions);
+		}
 		core.setResponses([answer(context)]);
 		return core.stream(model, context, streamOptions);
 	};

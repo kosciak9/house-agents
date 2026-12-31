@@ -170,8 +170,10 @@ export type Config = {
 	model: Model;
 	/**
 	 * Answers in its place whenever a request to `model` fails, e.g. `xai`
-	 * `grok-4.7`; the next request tries `model` again. The chat hears when
-	 * the agent turns to it and when `model` answers again.
+	 * `grok-4.7`; the next request tries `model` again, unless `model`
+	 * refused durably (budget, quota, auth), when it rests for 15 minutes
+	 * first. The chat hears when the agent turns to it and when `model`
+	 * answers again.
 	 */
 	fallbackModel?: Model;
 	/**
