@@ -6,7 +6,9 @@
 // dispatcher (its prompt is a script) and as the worker (each brief is one),
 // so this tests the harness, not a model's judgement.
 // Runs its own bot process on an empty session. Takes about a minute.
-import { mkdtempSync, rmSync } from "node:fs";
+
+import assert from "node:assert";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -14,7 +16,13 @@ import { after, before, test } from "node:test";
 import type { Client } from "tdl";
 
 import { type RunningBot, startBot } from "./bot.ts";
-import { call, SCRIPTED_MODEL, say, script } from "./scripted-model.ts";
+import {
+	COSTLY_MODEL,
+	call,
+	SCRIPTED_MODEL,
+	say,
+	script,
+} from "./scripted-model.ts";
 import {
 	botUsername,
 	connectTestUser,
@@ -135,4 +143,96 @@ test("dispatcher: briefs the workers", { timeout: 3 * MINUTE }, async (t) => {
 			NO_TOOL,
 		);
 	});
+});
+
+// The cost limits (`config.worker.limits`), on a bot of its own: the costly
+// scripted model charges $1 per answer, so `taskUsd` 2.5 blocks the
+// worker's fourth tool call, and its spend then puts the day over `dayUsd` 1,
+// so the next task the agent asked to run on it runs on the default instead.
+test("cost limits: taskUsd blocks tools, dayUsd forces the default model", {
+	timeout: 4 * MINUTE,
+}, async () => {
+	const limitsDir = mkdtempSync(path.join(tmpdir(), "e2e-limits-"));
+	const costlyCalls = path.join(limitsDir, "costly.log");
+	writeFileSync(costlyCalls, "");
+	process.env.E2E_COSTLY_CALLS_FILE = costlyCalls;
+	try {
+		await runningBot.stop();
+		runningBot = await startBot({
+			stateDir: limitsDir,
+			model: SCRIPTED_MODEL,
+			smallModel: SCRIPTED_MODEL,
+			worker: {
+				limits: { taskUsd: 2.5, dayUsd: 1 },
+				models: {
+					strong: { model: COSTLY_MODEL, description: "For hard tasks." },
+				},
+			},
+		});
+		const costlyCount = () =>
+			readFileSync(costlyCalls, "utf8").split("\n").filter(Boolean).length;
+
+		const blocked = await sendAndWaitForReply(
+			client,
+			bot,
+			script(
+				call("subagent", {
+					agent: "general",
+					tasks: [
+						{
+							intent: "e2e.cost",
+							model: "strong",
+							task: script(
+								call("codemode", { code: "return 1" }),
+								call("codemode", { code: "return 1" }),
+								call("codemode", { code: "return 1" }),
+								call("codemode", { code: "return 1" }),
+								say("Status: partial\n{{result}}"),
+							),
+						},
+					],
+				}),
+				say(`STARTED-${runId}`),
+				say("{{match:Status: partial[\\s\\S]*?budget}}"),
+			),
+			{
+				matches: (text) =>
+					text.includes("Status: partial") && text.includes("budget"),
+				timeoutMs: MINUTE,
+			},
+		);
+		assert.match(blocked, /Status: partial/);
+		assert.match(blocked, /budget/);
+		assert.match(blocked, /\$\d+\.\d\d of its \$2\.5 budget/);
+		const afterFirst = costlyCount();
+		assert.ok(afterFirst >= 4, `costly calls: ${afterFirst}`);
+
+		const limited = await sendAndWaitForReply(
+			client,
+			bot,
+			script(
+				call("subagent", {
+					agent: "general",
+					tasks: [
+						{
+							intent: "e2e.cost",
+							model: "strong",
+							task: script(say(`Status: done\nCHEAP-${runId}`)),
+						},
+					],
+				}),
+				say(`STARTED2-${runId}`),
+				say(
+					"{{match:(?<=Note: today's general-worker spend has reached the )day[U]sd}}",
+				),
+			),
+			{ matches: (text) => text.includes("dayUsd"), timeoutMs: MINUTE },
+		);
+		assert.match(limited, /dayUsd/);
+		assert.equal(costlyCount(), afterFirst);
+	} finally {
+		await runningBot.stop();
+		delete process.env.E2E_COSTLY_CALLS_FILE;
+		rmSync(limitsDir, { recursive: true, force: true });
+	}
 });
