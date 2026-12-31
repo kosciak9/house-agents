@@ -5,35 +5,45 @@ import { Cron } from "croner";
 
 import { agentModels, SMALL_MODEL } from "../agent/models.ts";
 import type { Retro, Reviews } from "../config.ts";
+import {
+	CLOSED_WINDOW,
+	clipNote,
+	DEFAULT_HEADING,
+	DEFAULT_WAKE,
+	inDay,
+	MAX_NEW_PER_REVIEW,
+	MAX_OPEN_MATTERS,
+	type Matter,
+	Matters,
+	type MattersDoc,
+	normalizeTitle,
+	openLines,
+	openMatters,
+	registerLines,
+	syncMatterWakesIn,
+} from "../matters/matters.ts";
 import { ask } from "../memory/llm.ts";
 import { scheduledInput } from "../scheduler/scheduled.ts";
 import { TIME_ZONE } from "../scheduler/schedules.ts";
-import { keepWakes, type Wake } from "../scheduler/wakes.ts";
-import { fromWall, toWall } from "../scheduler/wall.ts";
+import { momentOf } from "../scheduler/tools.ts";
+import { toWall } from "../scheduler/wall.ts";
 import { Scratchpad } from "../scratchpad/scratchpad.ts";
 import { type Job, Log } from "../subagents/log.ts";
 
 // At every review moment the harness wakes the agent with the review prompt.
 // Before it, the guard reads the last day of the conversation, across
-// compactions, and lists the matters still open with a time to come back to
-// each; the prompt carries the list, and the timed matters become wake-ups
-// labelled "guard", which replace those of the review before. The nightly
-// retro gives the agent the same day to learn from. Timers live in this
-// process: a firing missed while it was down still runs within `CATCH_UP`,
-// once (the request id), and is lost after.
+// compactions, the scratchpad and the register of matters, and answers with
+// operations on the register; the prompt then carries the open matters from
+// the register, whose wake-ups the register keeps. The nightly retro gives
+// the agent the same day to learn from. Timers live in this process: a
+// firing missed while it was down still runs within CATCH_UP, once (the
+// request id), and is lost after.
 
 const DAY = 24 * 60 * 60 * 1000;
 const CATCH_UP = 30 * 60 * 1000;
-const GUARD = "guard";
 // Each thing said, clipped, so that a day fits the guard's request.
 const CLIP = 400;
-// The guard's wake-ups come in the day, and at most this many.
-const MORNING = "08:00";
-const NIGHT_HOUR = 22;
-const MAX_WAKES = 10;
-
 const REPORT = /^Every (".+" )?subagent you started has answered/;
-const MATTER = /^[\s*-]*(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s*\|\s*(.+)$/gm;
 
 const textOf = (message: Message): string =>
 	typeof message.content === "string"
@@ -123,34 +133,268 @@ export const transcript = async (
 	}
 };
 
-// The guard's matters, with a time to come back in the day.
-const wakesOf = (
-	matters: string,
-	guard: NonNullable<Reviews["guard"]>,
+// The format appended to the guard prompt, as the dispatcher appends its own.
+const operationsFormat = (timeZone: string): string =>
+	"Answer with ONLY a JSON array of operations on the register of matters, one object per operation:\n" +
+	'- open a new matter: {"op": "open", "title": "...", "note": "the last move", "at": "YYYY-MM-DD HH:MM"} (the time in ' +
+	timeZone +
+	")\n" +
+	'- update an open matter: {"op": "update", "id": "m1", "note": "...", "at": "YYYY-MM-DD HH:MM"} with note and/or at\n' +
+	'- close an open matter: {"op": "close", "id": "m1", "why": "..."}\n' +
+	"Use the ids in <matters>. A closed matter is never reopened or changed; " +
+	"a new matter duplicating a title already there is dropped. An empty array when nothing changed.";
+
+const drop = (reason: string): void =>
+	console.error(`The guard dropped a matter operation: ${reason}`);
+
+// Its answer, checked as far as an array; each operation is checked on its own when applied.
+const parseOperations = (text: string): unknown[] | undefined => {
+	let value: unknown;
+	try {
+		value = JSON.parse(
+			text.slice(text.indexOf("["), text.lastIndexOf("]") + 1),
+		);
+	} catch {
+		return undefined;
+	}
+	return Array.isArray(value) ? value : undefined;
+};
+
+// Applies the guard's operations to the current register, inside the commit that
+// writes it: the register may have changed while its model call ran. Code, not
+// the prompt, keeps a closed matter untouched and a duplicate title out.
+const applyOperations = (
+	doc: MattersDoc,
+	ops: readonly unknown[],
 	now: number,
 	timeZone: string,
-): Wake[] =>
-	[...matters.matchAll(MATTER)]
-		.flatMap(([, wall, note]) => {
-			let at = fromWall(wall as string, timeZone);
-			if (!(at > now)) return [];
-			const day = toWall(at, timeZone).slice(0, 10);
-			const hour = Number(toWall(at, timeZone).slice(11, 13));
-			if (hour >= NIGHT_HOUR) {
-				at = fromWall(
-					`${toWall(at + DAY, timeZone).slice(0, 10)} ${MORNING}`,
-					timeZone,
-				);
-			} else if (toWall(at, timeZone).slice(11) < MORNING) {
-				at = fromWall(`${day} ${MORNING}`, timeZone);
+	snapshot: readonly Matter[],
+): void => {
+	const text = (value: unknown): string | undefined =>
+		typeof value === "string" ? value : undefined;
+	// The time as parsed, before the day clamp; a new or changed time must
+	// already be in the future before it is clamped into the day.
+	const atOf = (value: unknown): number => {
+		const wall = text(value);
+		return wall === undefined ? Number.NaN : momentOf(wall, timeZone);
+	};
+	// Which matters an update or close may touch, worked out once, before any
+	// operation is applied: open in the snapshot the guard saw and unchanged
+	// in the current register since. The register may have moved while its
+	// call ran, and an id created meanwhile (by the agent, or by an earlier
+	// open here) was never in the snapshot. Computing it once lets a second
+	// operation on the same matter (update the note, then close) apply even
+	// though the first changed its changedAt.
+	const eligible = new Set(
+		snapshot
+			.filter((seen) => seen.status === "open")
+			.filter(
+				(seen) =>
+					doc.matters.find((matter) => matter.id === seen.id)?.changedAt ===
+					seen.changedAt,
+			)
+			.map((seen) => seen.id),
+	);
+	let opened = 0;
+	for (const raw of ops) {
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+			drop("not an operation object");
+			continue;
+		}
+		const operation = raw as Record<string, unknown>;
+		if (operation.op === "open") {
+			const title = text(operation.title)?.trim();
+			const note = operation.note === undefined ? "" : text(operation.note);
+			const parsed = atOf(operation.at);
+			if (!title || note === undefined || Number.isNaN(parsed)) {
+				drop("an open needs a title, a note and a time");
+				continue;
 			}
-			const matter = (note as string).trim();
-			return [{ key: matter, at, prompt: `${guard.wake} ${matter}` }];
-		})
-		// The nearest first, each matter once.
-		.sort((a, b) => a.at - b.at)
-		.filter((wake, i, all) => all.findIndex((w) => w.key === wake.key) === i)
-		.slice(0, MAX_WAKES);
+			if (parsed <= now) {
+				drop("an open has no future time");
+				continue;
+			}
+			const at = inDay(parsed, timeZone);
+			if (opened >= MAX_NEW_PER_REVIEW) {
+				drop(`more than ${MAX_NEW_PER_REVIEW} new matters in one review`);
+				continue;
+			}
+			const normalized = normalizeTitle(title);
+			const duplicate = doc.matters.some(
+				(matter) =>
+					normalizeTitle(matter.title) === normalized &&
+					(matter.status === "open" || matter.closedAt >= now - CLOSED_WINDOW),
+			);
+			if (duplicate) {
+				drop(`a matter titled "${title}" is already there`);
+				continue;
+			}
+			if (openMatters(doc.matters).length >= MAX_OPEN_MATTERS) {
+				drop(`the register already has ${MAX_OPEN_MATTERS} open matters`);
+				continue;
+			}
+			doc.matters.push({
+				id: `m${doc.next}`,
+				title: clipNote(title),
+				note: clipNote(note),
+				openedAt: now,
+				changedAt: now,
+				by: "guard",
+				status: "open",
+				at,
+			});
+			doc.next += 1;
+			opened += 1;
+		} else if (operation.op === "update") {
+			const id = text(operation.id);
+			const index =
+				id === undefined
+					? -1
+					: doc.matters.findIndex((matter) => matter.id === id);
+			const matter = index < 0 ? undefined : doc.matters[index];
+			if (!id || !matter) {
+				drop("an update names no known matter");
+				continue;
+			}
+			if (matter.status === "closed") {
+				drop(`${id} is closed and stays closed`);
+				continue;
+			}
+			if (!eligible.has(id)) {
+				drop(`${id} changed since the guard saw it`);
+				continue;
+			}
+			const hasNote = "note" in operation;
+			const note = hasNote ? text(operation.note) : undefined;
+			const hasAt = "at" in operation;
+			const parsed = hasAt ? atOf(operation.at) : undefined;
+			// Repeating the matter's current time (same minute) is no change:
+			// keep it as the user chose it, instead of clamping it into the day.
+			const repeats =
+				hasAt &&
+				parsed !== undefined &&
+				!Number.isNaN(parsed) &&
+				Math.floor(parsed / 60_000) === Math.floor(matter.at / 60_000);
+			if (
+				(!hasNote && !hasAt) ||
+				(hasNote && note === undefined) ||
+				(hasAt &&
+					(parsed === undefined ||
+						Number.isNaN(parsed) ||
+						(!repeats && parsed <= now)))
+			) {
+				drop(`an update of ${id} needs a note and/or a future time`);
+				continue;
+			}
+			const at =
+				hasAt && !repeats && parsed !== undefined
+					? inDay(parsed, timeZone)
+					: undefined;
+			doc.matters[index] = {
+				...matter,
+				...(hasNote && note !== undefined && { note: clipNote(note) }),
+				...(at !== undefined && { at }),
+				changedAt: now,
+			};
+		} else if (operation.op === "close") {
+			const id = text(operation.id);
+			const why = text(operation.why)?.trim();
+			const index =
+				id === undefined
+					? -1
+					: doc.matters.findIndex((matter) => matter.id === id);
+			const matter = index < 0 ? undefined : doc.matters[index];
+			if (!id || !matter || !why) {
+				drop("a close needs a known matter and why");
+				continue;
+			}
+			if (matter.status === "closed") {
+				drop(`${id} is already closed`);
+				continue;
+			}
+			if (!eligible.has(id)) {
+				drop(`${id} changed since the guard saw it`);
+				continue;
+			}
+			doc.matters[index] = {
+				id: matter.id,
+				title: matter.title,
+				note: matter.note,
+				openedAt: matter.openedAt,
+				changedAt: now,
+				by: matter.by,
+				status: "closed",
+				closedAt: now,
+				why: clipNote(why),
+			};
+		} else {
+			drop(`unknown operation ${JSON.stringify(operation.op)}`);
+		}
+	}
+};
+
+// The register as it stands, with its wake-ups kept.
+const syncRegister = async (
+	conversation: Conversation,
+	wake: string,
+): Promise<Matter[]> =>
+	conversation.commit(async (tx) => {
+		const doc = await syncMatterWakesIn(tx, conversation.id, wake);
+		return doc.matters.map((matter) => ({ ...matter }));
+	}, BACKGROUND_CONTEXT);
+
+// The matters after the guard's operations, applied to the current register.
+const guardMatters = async (
+	conversation: Conversation,
+	guard: NonNullable<Reviews["guard"]>,
+	timeZone: string,
+): Promise<Matter[]> => {
+	const wake = guard.wake ?? DEFAULT_WAKE;
+	const now = Date.now();
+	const lines = await transcript(conversation, now - DAY, timeZone);
+	const before = await conversation.commit(async (tx) => {
+		const register = await tx.doc(Matters, conversation.id);
+		const pad = (await tx.doc(Scratchpad, conversation.id)).text;
+		return { matters: register.matters.map((matter) => ({ ...matter })), pad };
+	}, BACKGROUND_CONTEXT);
+	const answer = await ask(agentModels, guard.model ?? SMALL_MODEL, {
+		system: `${guard.prompt}\n\n${operationsFormat(timeZone)}`,
+		prompt:
+			"Now: " +
+			toWall(now, timeZone) +
+			" (" +
+			timeZone +
+			")\n" +
+			"<conversation>\n" +
+			(lines || "(empty)") +
+			"\n</conversation>\n\n" +
+			"<scratchpad>\n" +
+			(before.pad || "(empty)") +
+			"\n</scratchpad>\n\n" +
+			"<matters>\n" +
+			(registerLines(before.matters, now, timeZone).join("\n") || "(none)") +
+			"\n</matters>",
+	});
+	if (!answer.ok) {
+		console.error("The guard failed:", answer.error);
+		return syncRegister(conversation, wake);
+	}
+	const ops = parseOperations(answer.text);
+	if (ops === undefined) {
+		console.error(
+			"The guard's answer did not parse as operations; the register is unchanged",
+		);
+		return syncRegister(conversation, wake);
+	}
+	return conversation.commit(async (tx) => {
+		const doc = await tx.doc(Matters, conversation.id);
+		applyOperations(doc, ops, Date.now(), timeZone, before.matters);
+		// A parsed answer replaces the guard's old wake-ups; before this
+		// they may still fire as before.
+		await syncMatterWakesIn(tx, conversation.id, wake, true);
+		return doc.matters.map((matter) => ({ ...matter }));
+	}, BACKGROUND_CONTEXT);
+};
 
 const review = async (
 	conversation: Conversation,
@@ -160,13 +404,23 @@ const review = async (
 ): Promise<void> => {
 	let prompt = reviews.prompt;
 	const { guard } = reviews;
-	// The review comes even when the guard fails.
-	if (guard) {
+	const wake = guard?.wake ?? DEFAULT_WAKE;
+	let matters: Matter[] | undefined;
+	try {
+		matters = guard
+			? await guardMatters(conversation, guard, timeZone)
+			: await syncRegister(conversation, wake);
+	} catch (error) {
+		console.error("The guard failed:", error);
 		try {
-			prompt += await guardList(conversation, guard, timeZone);
-		} catch (error) {
-			console.error("The guard failed:", error);
+			matters = await syncRegister(conversation, wake);
+		} catch {
+			matters = undefined;
 		}
+	}
+	const open = openLines(matters ?? [], Date.now(), timeZone);
+	if (open.length > 0) {
+		prompt += `\n\n${guard?.heading ?? DEFAULT_HEADING}\n${open.join("\n")}`;
 	}
 	await conversation.submit(
 		{
@@ -177,32 +431,6 @@ const review = async (
 		},
 		BACKGROUND_CONTEXT,
 	);
-};
-
-// The guard's list, after setting its wake-ups; empty when it has none.
-const guardList = async (
-	conversation: Conversation,
-	guard: NonNullable<Reviews["guard"]>,
-	timeZone: string,
-): Promise<string> => {
-	const now = Date.now();
-	const lines = await transcript(conversation, now - DAY, timeZone);
-	const scratchpad = await conversation.commit(
-		async (tx) => (await tx.doc(Scratchpad, conversation.id)).text,
-		BACKGROUND_CONTEXT,
-	);
-	const answer = await ask(agentModels, guard.model ?? SMALL_MODEL, {
-		system: guard.prompt,
-		prompt: `Now: ${toWall(now, timeZone)} (${timeZone})\n<conversation>\n${lines || "(empty)"}\n</conversation>\n\n<scratchpad>\n${scratchpad || "(empty)"}\n</scratchpad>`,
-	});
-	if (!answer.ok) throw new Error(answer.error);
-	await keepWakes(
-		conversation,
-		GUARD,
-		wakesOf(answer.text, guard, now, timeZone),
-		BACKGROUND_CONTEXT,
-	);
-	return `\n\n${guard.heading}\n${answer.text}`;
 };
 
 // Runs `fire` at every firing of `cron`, and once at start for a firing

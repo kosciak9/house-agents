@@ -80,21 +80,22 @@ export type Reviews = {
 	prompt: string;
 	/**
 	 * The guard: before each review, a separate model call (`smallModel`) reads
-	 * the last day of the conversation and lists the matters still open, one
-	 * per line, each opening with the time worth coming back to it,
-	 * `YYYY-MM-DD HH:MM | ` in `timeZone`. The review prompt carries its list,
-	 * and each timed matter becomes a wake-up of the agent, replacing those of
-	 * the review before.
+	 * the last day of the conversation, the scratchpad and the register of
+	 * matters, and answers with operations on the register (open, update or
+	 * close a matter by id); the harness describes that format to it and
+	 * applies each operation to the current register, dropping a closed
+	 * matter it would change or reopen and a new matter duplicating a title.
+	 * The review prompt then carries the open matters from the register.
 	 */
 	guard?: {
-		/** Its system prompt; it must ask for the line format above. */
+		/** Its system prompt; the operations format is appended to it. */
 		prompt: string;
 		/** The model it runs on; `smallModel` by default. */
 		model?: Model;
-		/** Introduces its list in the review prompt. */
-		heading: string;
-		/** Opens the prompt of each wake-up it sets, before the matter. */
-		wake: string;
+		/** Introduces the open matters in the review prompt. "Open matters:" by default. */
+		heading?: string;
+		/** Opens the prompt of a matter's wake-up, before its id, title and note. */
+		wake?: string;
 	};
 };
 
@@ -230,7 +231,7 @@ export type Config = {
 	smallModel?: Model;
 	/** The subagents the agent may start, by name. */
 	subagents?: Record<string, Subagent>;
-	/** When the harness wakes the agent to review, with the guard's list. */
+	/** When the harness wakes the agent to review, with the open matters. */
 	reviews?: Reviews;
 	/** When the harness gives the agent its day for a retro. */
 	retro?: Retro;
@@ -401,14 +402,16 @@ export const useConfig = (value: Config): void => {
 			typeof reviews.prompt !== "string" ||
 			!reviews.prompt ||
 			(reviews.guard !== undefined &&
-				!["prompt", "heading", "wake"].every(
-					(field) =>
-						typeof reviews.guard?.[field as "prompt"] === "string" &&
-						reviews.guard[field as "prompt"],
-				)))
+				(typeof reviews.guard?.prompt !== "string" ||
+					!reviews.guard.prompt ||
+					(reviews.guard.heading !== undefined &&
+						(typeof reviews.guard.heading !== "string" ||
+							!reviews.guard.heading)) ||
+					(reviews.guard.wake !== undefined &&
+						(typeof reviews.guard.wake !== "string" || !reviews.guard.wake)))))
 	) {
 		throw new Error(
-			"config.reviews needs a valid cron and timeZone, a prompt, and a guard with prompt, heading and wake",
+			"config.reviews needs a valid cron and timeZone, a prompt, and a guard with a prompt",
 		);
 	}
 	for (const [name, source] of Object.entries(sources ?? {})) {

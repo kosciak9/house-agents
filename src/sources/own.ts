@@ -154,9 +154,14 @@ const sourceSetTool = defineTool({
 	execute: async (args, api, context) => {
 		const name = args.name.trim();
 		const configured = Object.keys(config().sources ?? {});
-		if (!NAME.test(name) || configured.includes(name) || name === "guard") {
+		if (
+			!NAME.test(name) ||
+			configured.includes(name) ||
+			name === "guard" ||
+			name === "matters"
+		) {
 			return reply(
-				`Not set: name it with lowercase letters, digits and -, other than ${["guard", ...configured].join(", ")}.`,
+				`Not set: name it with lowercase letters, digits and -, other than ${["guard", "matters", ...configured].join(", ")}.`,
 				true,
 			);
 		}
