@@ -41,9 +41,9 @@ const MAX_DELAY = 366 * 24 * 60 * 60_000;
 // The moment `at` names: a wall time in `TIME_ZONE`, or a delay from now
 // ("+20s", "+15m", "+2h", "+1d") of up to a year, in whole seconds; `NaN` for
 // anything else.
-const momentOf = (at: string): number => {
+export const momentOf = (at: string, timeZone: string = TIME_ZONE): number => {
 	const delay = /^\+\s*(\d+)\s*([smhd])$/.exec(at.trim());
-	if (!delay) return fromWall(at, TIME_ZONE);
+	if (!delay) return fromWall(at, timeZone);
 	const ms = Number(delay[1]) * (UNITS[delay[2] as string] ?? Number.NaN);
 	if (!(ms <= MAX_DELAY)) return Number.NaN;
 	return Math.ceil((Date.now() + ms) / 1000) * 1000;
@@ -259,17 +259,25 @@ export const cronDeleteTool = defineTool({
 	// Removing the index entry cancels the schedule; its task sees the removal
 	// and aborts itself.
 	execute: async (args, api, context) => {
-		const removed = await api.commit(async (tx) => {
+		const outcome = await api.commit(async (tx) => {
 			const { schedules } = await tx.doc(Schedules, api.conversationId);
-			if (schedules[args.id] === undefined) return false;
+			const schedule = schedules[args.id];
+			if (schedule === undefined) return "unknown" as const;
+			// A matter's wake-up belongs to the register, which still promises
+			// it; move or close the matter instead of deleting it here.
+			if (schedule.type === "wakeup" && schedule.origin === "matters") {
+				return "matter" as const;
+			}
 			delete schedules[args.id];
-			return true;
+			return "removed" as const;
 		}, context);
 
 		return text([
-			removed
+			outcome === "removed"
 				? `Schedule ${args.id} cancelled.`
-				: `No schedule with ID "${args.id}". Use cron_list to see active schedules.`,
+				: outcome === "matter"
+					? `Schedule ${args.id} is a matter's wake-up; use matter_set to move the matter or matter_close to close it.`
+					: `No schedule with ID "${args.id}". Use cron_list to see active schedules.`,
 		]);
 	},
 });

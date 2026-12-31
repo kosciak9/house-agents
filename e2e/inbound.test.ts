@@ -1,6 +1,7 @@
 // Contract: the harness wakes the agent for a review at every firing of its
-// cron, with the guard's list of the matters still open, and keeps one
-// wake-up per timed matter of the latest list, labelled "guard". A source the
+// cron, with the open matters from the register after the guard's operations
+// on it (open, update, close by id); the register keeps one wake-up per open
+// matter, labelled "matters", and a closed one is never reopened. A source the
 // harness reads on its own writes its new items into the conversation
 // without waking the agent, and keeps exactly the wake-ups it asks for,
 // replacing one that changed. The scripted model (`e2e/scripted-model.ts`)
@@ -8,12 +9,12 @@
 // model's judgement; the source is a tool of a test MCP server
 // (`e2e/mcp/server.ts`) whose answer the test rewrites; its cursor is an
 // object, as real sources' are. The guard also reads
-// the agent's scratchpad, and the nightly retro carries the day and the
+// the register and the agent's scratchpad, and the nightly retro carries the day and the
 // tasks its subagents did, each with the worker model it picked. A source the
 // agent's worker sets up (a script) shows its first read, wakes the agent, is
 // then read on its own like the others, and goes with its wake-ups once
 // deleted.
-// Runs its own bot process on an empty session. Takes about three minutes.
+// Runs its own bot process on an empty session. Takes about four minutes.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -94,12 +95,21 @@ before(async () => {
 		reviews: {
 			cron: "*/20 * * * * *",
 			timeZone: "Europe/Warsaw",
-			// The guard's line; the lookahead keeps it off this script's own text.
-			prompt: script(say(`${review} {{match:${matter}(?= still)[^\\n]*}}`)),
+			// The open line of the register; the lookbehind keeps it off the closed
+			// line and the lookahead off this script's own text.
+			prompt: script(
+				say(
+					`${review} {{match:Open matters:\\n- m\\d+ [^\\n]*${matter}(?= still)[^\\n]*}}`,
+				),
+			),
 			guard: {
+				// The guard's operations, every review: open its matter, then update
+				// it with what the scratchpad holds. Once the matter is closed both
+				// are dropped, which the later steps rely on.
 				prompt: script(
 					say(
-						`2099-06-01 12:00 | ${matter} still open {{match:PAD-[A-Z0-9]+}}`,
+						`[{"op":"open","title":"${matter} still open","note":"{{match:(?<=<scratchpad>\\n)PAD-[A-Z0-9]+(?=\\n</scratchpad>)}}","at":"2099-06-01 12:00"},` +
+							`{"op":"update","id":"m1","note":"{{match:(?<=<scratchpad>\\n)PAD-[A-Z0-9]+(?=\\n</scratchpad>)}}"}]`,
 					),
 				),
 				heading: "Open matters:",
@@ -142,26 +152,27 @@ after(async () => {
 });
 
 test("inbound: reviews with the guard's matters; sources", {
-	timeout: 4 * MINUTE,
+	timeout: 5 * MINUTE,
 }, async (t) => {
 	await t.test("a review wakes the agent with the guard's list", async () => {
 		const text = await waitForBotMessage(client, bot, {
 			matches: (text) => text.startsWith(review),
 			timeoutMs: MINUTE,
 		});
-		assert.equal(text, `${review} ${matter} still open`);
+		assert.ok(text.startsWith(`${review} Open matters:`), text);
+		assert.ok(text.includes(`${matter} still open`), text);
 	});
 
 	await t.test(
-		"the guard's matter is one wake-up, also after the next review",
+		"the guard's matter is one wake-up, also after the next review (its duplicate dropped)",
 		async () => {
 			await waitForBotMessage(client, bot, {
 				matches: (text) => text.startsWith(review),
 				timeoutMs: MINUTE,
 			});
 			const list = await schedules();
-			assert.equal(count(list, `Back to: ${matter} still open`), 1, list);
-			assert.match(list, /\] guard: wakeup at /);
+			assert.equal(count(list, `${matter} still open`), 1, list);
+			assert.match(list, /\] matters: wakeup at /);
 		},
 	);
 
@@ -177,6 +188,142 @@ test("inbound: reviews with the guard's matters; sources", {
 			timeoutMs: MINUTE,
 		});
 	});
+
+	await t.test("matter_set without a future time is refused", async () => {
+		const text = await sendAndWaitForReply(
+			client,
+			bot,
+			script(
+				call("matter_set", { title: `PAST-${runId}`, at: "2001-01-01 12:00" }),
+				say("{{result}}"),
+			),
+			{ matches: (text) => text.startsWith("Not saved:"), timeoutMs: MINUTE },
+		);
+		assert.match(text, /has passed/);
+	});
+
+	await t.test(
+		"two matters at one time both wake the agent, also after the first is closed",
+		async () => {
+			const setMatter = async (title: string): Promise<string> => {
+				const saved = await sendAndWaitForReply(
+					client,
+					bot,
+					script(
+						call("matter_set", { title, note: `DUE-${runId}`, at: "+15s" }),
+						say("{{result}}"),
+					),
+					{
+						matches: (text) => /Matter m\d+ saved/.test(text),
+						timeoutMs: MINUTE,
+					},
+				);
+				const id = /Matter (m\d+) saved/.exec(saved)?.[1];
+				assert.ok(id, saved);
+				return id;
+			};
+			// Only a delivered wake-up sits in a <scheduled> input, ending with
+			// its note before </scheduled>; the scheduler section of the system
+			// prompt lists the same prompt without that wrapping.
+			const probe = async (
+				id: string,
+				title: string,
+				tag: string,
+			): Promise<void> => {
+				const reply = await sendAndWaitForReply(
+					client,
+					bot,
+					script(
+						say(
+							`${tag} {{match:(?<=<scheduled>\\nBack to: )${id}: ${title}\\nDUE-${runId}(?=\\n</scheduled>)}}`,
+						),
+					),
+					{
+						matches: (text) =>
+							text.startsWith(tag) && text.includes(`${id}: ${title}`),
+						timeoutMs: 25 * SECOND,
+					},
+				);
+				assert.ok(reply.includes(`${id}: ${title}`), reply);
+			};
+			const titleA = `WAKEA-${runId}`;
+			const titleB = `WAKEB-${runId}`;
+			const idA = await setMatter(titleA);
+			const idB = await setMatter(titleB);
+			// Past both times: both wake-ups have fired, their entries are gone.
+			await new Promise((resolve) => setTimeout(resolve, 20 * SECOND));
+			await probe(idA, titleA, "WOKE-A");
+			// Closing the first right after it fired syncs the register; the
+			// second must still have been delivered at the shared time.
+			await sendAndWaitForReply(
+				client,
+				bot,
+				script(
+					call("matter_close", { id: idA, reason: `DONE-${runId}` }),
+					say("{{result}}"),
+				),
+				{
+					matches: (text) => text.startsWith(`Matter ${idA} closed`),
+					timeoutMs: MINUTE,
+				},
+			);
+			await probe(idB, titleB, "WOKE-B");
+			const list = await schedules();
+			assert.equal(count(list, titleA), 0, list);
+			assert.equal(count(list, titleB), 0, list);
+		},
+	);
+	await t.test(
+		"a closed matter is not reopened by the guard and its wake-up is gone",
+		async () => {
+			const list = await schedules();
+			const id = new RegExp(`(m\\d+): ${matter}`).exec(list)?.[1];
+			assert.ok(id, list);
+			const closed = await sendAndWaitForReply(
+				client,
+				bot,
+				script(
+					call("matter_close", { id, reason: `SETTLED-${runId}` }),
+					say("{{result}}"),
+				),
+				{
+					matches: (text) => text.startsWith(`Matter ${id} closed`),
+					timeoutMs: MINUTE,
+				},
+			);
+			assert.ok(closed.includes(matter), closed);
+			assert.equal(count(await schedules(), `${matter} still open`), 0);
+			// The agent cannot bring it back by title either: a new matter with
+			// the closed title is refused, naming the closed matter.
+			const refused = await sendAndWaitForReply(
+				client,
+				bot,
+				script(
+					call("matter_set", {
+						title: `${matter} still open`,
+						at: "2099-06-01 12:00",
+					}),
+					say("{{result}}"),
+				),
+				{
+					matches: (text) => text.startsWith("Not saved:"),
+					timeoutMs: 20 * SECOND,
+				},
+			);
+			assert.ok(refused.includes(id), refused);
+			// The guard answers every review with an open of this title and an
+			// update of it; both are dropped. After the next review (whose prompt
+			// is written after the guard ran) no wake-up is back: a reopened
+			// matter would have one at its 2099 time. The schedules, not the
+			// review text, are the evidence: the scripted model's match can
+			// quote an older open line from the conversation.
+			await waitForBotMessage(client, bot, {
+				matches: (text) => text.startsWith(review),
+				timeoutMs: MINUTE,
+			});
+			assert.equal(count(await schedules(), `${matter} still open`), 0);
+		},
+	);
 
 	await t.test("the retro carries the day and its tasks", async () => {
 		const reported = `JOB-DONE-${runId}`;

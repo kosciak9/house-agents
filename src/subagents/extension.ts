@@ -86,6 +86,7 @@ const NOT_FOR_WORKERS = new Set([
 	"codemode",
 	"subagent",
 	"scratchpad",
+	"matters",
 	"scheduler",
 	"subagent-control",
 ]);
