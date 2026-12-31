@@ -72,6 +72,8 @@ const schedules = () =>
 		script(call("cron_list", {}), say("{{result}}")),
 		{ matches: isAnswer, timeoutMs: MINUTE },
 	);
+// The agent's and the reviews', whatever the host's own is.
+const TIME_ZONE = "Europe/Warsaw";
 const count = (text: string, part: string) => text.split(part).length - 1;
 
 before(async () => {
@@ -86,6 +88,7 @@ before(async () => {
 		stateDir: directory,
 		model: SCRIPTED_MODEL,
 		smallModel: SCRIPTED_MODEL,
+		timeZone: TIME_ZONE,
 		mcpServers: {
 			updates: {
 				url: server.url,
@@ -94,7 +97,7 @@ before(async () => {
 		},
 		reviews: {
 			cron: "*/20 * * * * *",
-			timeZone: "Europe/Warsaw",
+			timeZone: TIME_ZONE,
 			// The open line of the register; the lookbehind keeps it off the closed
 			// line and the lookahead off this script's own text.
 			prompt: script(
@@ -119,7 +122,7 @@ before(async () => {
 		retro: {
 			// Apart from the reviews: one firing would hide the other.
 			cron: "15 * * * * *",
-			timeZone: "Europe/Warsaw",
+			timeZone: TIME_ZONE,
 			// A line of the day, which only the retro's <day> holds, and the
 			// test's task, which only its <jobs> has as a line.
 			prompt: script(
@@ -205,12 +208,27 @@ test("inbound: reviews with the guard's matters; sources", {
 	await t.test(
 		"two matters at one time both wake the agent, also after the first is closed",
 		async () => {
+			// One absolute wall time in the reviews' zone, far enough ahead for
+			// both calls: each matter_set with its own "+15s" could land in a
+			// different minute, where the staggering this guards against never
+			// applied.
+			const target = Date.now() + 30 * SECOND;
+			const at = new Intl.DateTimeFormat("sv-SE", {
+				timeZone: TIME_ZONE,
+				year: "numeric",
+				month: "2-digit",
+				day: "2-digit",
+				hour: "2-digit",
+				minute: "2-digit",
+				second: "2-digit",
+				hourCycle: "h23",
+			}).format(target);
 			const setMatter = async (title: string): Promise<string> => {
 				const saved = await sendAndWaitForReply(
 					client,
 					bot,
 					script(
-						call("matter_set", { title, note: `DUE-${runId}`, at: "+15s" }),
+						call("matter_set", { title, note: `DUE-${runId}`, at }),
 						say("{{result}}"),
 					),
 					{
@@ -250,8 +268,10 @@ test("inbound: reviews with the guard's matters; sources", {
 			const titleB = `WAKEB-${runId}`;
 			const idA = await setMatter(titleA);
 			const idB = await setMatter(titleB);
-			// Past both times: both wake-ups have fired, their entries are gone.
-			await new Promise((resolve) => setTimeout(resolve, 20 * SECOND));
+			// Past the shared time: both wake-ups have fired.
+			await new Promise((resolve) =>
+				setTimeout(resolve, Math.max(0, target - Date.now()) + 3 * SECOND),
+			);
 			await probe(idA, titleA, "WOKE-A");
 			// Closing the first right after it fired syncs the register; the
 			// second must still have been delivered at the shared time.
