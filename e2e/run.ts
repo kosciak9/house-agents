@@ -2,7 +2,11 @@
 // (`cron` or `e2e/cron.test.ts`; by default all but the smoke test, whose
 // contract every other file covers) one at a time, with the compact reporter
 // of `e2e/reporter.ts`. Runs from every checkout share the test bot, so a run
-// waits for any other one to finish first.
+// waits for any other one to finish first. `--grep` matches top-level test
+// names only: node matches a top-level test before any t.test() step inside
+// it runs, so a pattern matching none would leave the file's before() still
+// going while after() stops what never started, hanging the run (and the
+// lock) forever. Such runs are refused below instead.
 import { spawn } from "node:child_process";
 import {
 	globSync,
@@ -33,6 +37,24 @@ const files =
 		: globSync("e2e/*.test.ts")
 				.filter((file) => file !== SMOKE_TEST)
 				.sort();
+
+// With --grep, only files with a matching top-level test run; a pattern
+// matching none anywhere is an error, not a silent pass.
+if (values.grep) {
+	const pattern = new RegExp(values.grep);
+	const matching = files.filter((file) =>
+		[...readFileSync(file, "utf8").matchAll(/^test\("([^"]+)"/gm)].some(
+			(match) => pattern.test(match[1] as string),
+		),
+	);
+	if (matching.length === 0) {
+		console.error(
+			`--grep '${values.grep}' matches no top-level test in: ${files.join(", ")}`,
+		);
+		process.exit(1);
+	}
+	files.splice(0, files.length, ...matching);
+}
 
 const isAlive = (pid: number): boolean => {
 	try {

@@ -59,14 +59,37 @@ export const createTestUserClient = (
 	});
 };
 
+const LOGIN_TIMEOUT_MS = 60_000;
+
 export const connectTestUser = async (): Promise<tdl.Client> => {
 	const client = createTestUserClient();
-	await client.login({
-		getPhoneNumber: () =>
-			Promise.reject(
-				new Error("The test user is not logged in; run pnpm e2e:login"),
-			),
-	});
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		await Promise.race([
+			client.login({
+				getPhoneNumber: () =>
+					Promise.reject(
+						new Error("The test user is not logged in; run pnpm e2e:login"),
+					),
+			}),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() =>
+						reject(
+							new Error(
+								"Logging in the test user did not finish within 60 seconds",
+							),
+						),
+					LOGIN_TIMEOUT_MS,
+				);
+			}),
+		]);
+	} catch (error) {
+		clearTimeout(timer);
+		await client.close().catch(() => {});
+		throw error;
+	}
+	clearTimeout(timer);
 	return client;
 };
 
