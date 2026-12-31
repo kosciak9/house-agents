@@ -602,3 +602,59 @@ export const reactInBotChat = async (
 		reaction_type: { _: "reactionTypeEmoji", emoji },
 	});
 };
+
+/**
+ * Taps the next inline button labelled `buttonText` on a bot message whose
+ * text `matches`, and resolves with that message's text.
+ */
+export const tapBotButton = async (
+	client: tdl.Client,
+	bot: string,
+	buttonText: string,
+	{
+		matches = anyMessage,
+		timeoutMs = 60_000,
+	}: { matches?: MessageFilter; timeoutMs?: number } = {},
+): Promise<string> => {
+	const chatId = await botChatId(client, bot);
+	return new Promise((resolve, reject) => {
+		const finish = (settle: () => void) => {
+			clearTimeout(timer);
+			client.off("update", onUpdate);
+			settle();
+		};
+		const onUpdate = (update: Update) => {
+			if (update._ !== "updateNewMessage") return;
+			const { message } = update;
+			if (message.chat_id !== chatId || message.is_outgoing) return;
+			const text = messageText(message);
+			if (!matches(text)) return;
+			const markup = message.reply_markup;
+			if (markup?._ !== "replyMarkupInlineKeyboard") return;
+			const button = markup.rows
+				.flat()
+				.find((item) => item.text === buttonText);
+			if (button?.type._ !== "inlineKeyboardButtonTypeCallback") return;
+			const data = button.type.data;
+			finish(() => {
+				void client
+					.invoke({
+						_: "getCallbackQueryAnswer",
+						chat_id: chatId,
+						message_id: message.id,
+						payload: { _: "callbackQueryPayloadData", data },
+					})
+					.then(() => resolve(text))
+					.catch(reject);
+			});
+		};
+		client.on("update", onUpdate);
+		const timer = setTimeout(
+			() =>
+				finish(() =>
+					reject(new Error(`No button ${buttonText} within ${timeoutMs} ms`)),
+				),
+			timeoutMs,
+		);
+	});
+};

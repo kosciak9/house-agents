@@ -2,6 +2,7 @@ import type { CommandMiddleware, Context } from "grammy";
 
 import { harness, root } from "../agent/harness.ts";
 import type { Mcp } from "../mcp/start.ts";
+import { handleApprovalCallback } from "./approvals.ts";
 import { bot, chatId, environment } from "./bot.ts";
 import {
 	createDiagnosticsCommand,
@@ -115,6 +116,7 @@ export const startTelegram = async ({ mcp }: { mcp: Mcp }): Promise<void> => {
 		chat.command(command, ...handlers);
 	}
 	chat.callbackQuery(/^diagnostics-memory:/, handleDiagnosticsMemoryCallback);
+	chat.callbackQuery(/^approval:/, handleApprovalCallback);
 	// Only the menu: Telegram keeps the last one, and the bot neither waits for it
 	// nor fails without it.
 	void bot.api

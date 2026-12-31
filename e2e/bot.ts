@@ -69,6 +69,7 @@ export const startBot = async ({
 	mcp = {},
 	subagents = {},
 	smallModel,
+	approvals,
 	reviews,
 	retro,
 	sources,
@@ -90,6 +91,8 @@ export const startBot = async ({
 	subagents?: Record<string, unknown>;
 	/** The config's `smallModel`. */
 	smallModel?: Model;
+	/** The config's `approvals` (JSON values only, e.g. `true`). */
+	approvals?: Record<string, Record<string, unknown>>;
 	/** The config's `reviews`. */
 	reviews?: Reviews;
 	/** The config's `retro`. */
@@ -116,6 +119,7 @@ export const startBot = async ({
 		mcp,
 		subagents,
 		...(smallModel && { smallModel }),
+		...(approvals && { approvals }),
 		...(reviews && { reviews }),
 		...(retro && { retro }),
 		...(sources && { sources }),

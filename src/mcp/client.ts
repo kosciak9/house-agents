@@ -10,6 +10,7 @@ import type {
 	Tool as McpTool,
 } from "@modelcontextprotocol/sdk/types.js";
 
+import { askApproval, needsApproval } from "./approval.ts";
 import type { Policy, ServerConfig } from "./config.ts";
 import { createOAuthProvider, hasTokens, type TokenStore } from "./oauth.ts";
 
@@ -168,10 +169,28 @@ export const allowedTools = async (
 				inputSchema: tool.inputSchema,
 				outputSchema: resultSchema(tool.outputSchema),
 				execute: async (args, { signal }) => {
+					// The snapshot is what the owner approves and what runs, even
+					// if a predicate or the caller mutates the original meanwhile.
+					const snapshot = structuredClone(args) as Record<string, unknown>;
+					if (needsApproval(server, tool.name, snapshot)) {
+						const outcome = await askApproval({
+							server,
+							tool: tool.name,
+							args: snapshot,
+							...(signal && { signal }),
+						});
+						if (outcome !== "approved") {
+							throw new Error(
+								outcome === "too_large"
+									? `The owner was not asked to approve calling ${server}__${tool.name}; its arguments are too large to show the owner in full, so nothing was done. Shorten the arguments and try again.`
+									: `The owner did not approve calling ${server}__${tool.name}; nothing was done (${outcome}). Report this to the user instead of trying another way.`,
+							);
+						}
+					}
 					try {
 						return scriptValue(
 							(await client.callTool(
-								{ name: tool.name, arguments: args as Record<string, unknown> },
+								{ name: tool.name, arguments: snapshot },
 								undefined,
 								{ timeout: CALL_TIMEOUT_MS, signal },
 							)) as CallToolResult,
